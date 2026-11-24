@@ -231,7 +231,7 @@ fn protocol_check(
         Err(problem) => Check::failing(
             name,
             problem.clone(),
-            "Run the MCP server inside the Umbriel session: check that WAYLAND_DISPLAY and XDG_RUNTIME_DIR are set.",
+            "Run the MCP server inside the Umbriel session: check that WAYLAND_DISPLAY and XDG_RUNTIME_DIR are set. A server started as a service before login needs the session variables imported first (systemctl --user import-environment WAYLAND_DISPLAY) and a restart.",
         ),
     }
 }

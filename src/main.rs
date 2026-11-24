@@ -19,6 +19,7 @@ mod setting;
 mod uninstall;
 mod update;
 mod watching;
+mod wayland_display;
 mod window_capture;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
@@ -2012,8 +2013,13 @@ enum Command {
     },
 }
 
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    wayland_display::export_display_when_missing();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<std::process::ExitCode> {
+async fn run() -> anyhow::Result<std::process::ExitCode> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Doctor) => return Ok(doctor::run()),

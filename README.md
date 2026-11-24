@@ -240,6 +240,11 @@ the package to install.
 The socket is found through `UMBRIEL_SOCKET`, falling back to
 `$XDG_RUNTIME_DIR/umbriel-$WAYLAND_DISPLAY.sock`.
 
+When `WAYLAND_DISPLAY` is not set, the server reads the display name from the
+`umbriel-<display>.sock` file in `$XDG_RUNTIME_DIR` (and uses `wayland-0` if there is none),
+so keyboard, pointer, screenshot and clipboard tools work in a server started before the
+session variables existed. `XDG_RUNTIME_DIR` is still required.
+
 ## Register with your harness
 
 ```sh
