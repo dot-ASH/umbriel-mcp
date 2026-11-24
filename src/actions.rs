@@ -155,7 +155,8 @@ const WORKSPACE_SELECTING_ACTIONS: &[&str] = &["workspace-switch", "window-move-
 fn legacy_form(text: &str) -> Option<(&str, &str)> {
     let first_word = text.split_whitespace().next()?;
     let (name, _) = first_word.split_once(':')?;
-    let looks_like_an_action_name = !name.is_empty()
+    let looks_like_an_action_name = name
+        .starts_with(|character: char| character.is_ascii_alphanumeric())
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '-');
@@ -187,10 +188,20 @@ pub fn words_for_command_line(text: &str) -> Result<Vec<String>> {
         return Ok(vec!["spawn".to_owned(), command.trim().to_owned()]);
     }
     let words = split_words(text)?;
-    if words.is_empty() {
-        return Err(anyhow!("the action is empty"));
+    match words.first() {
+        None => Err(anyhow!("the action is empty")),
+        Some(name) if name.starts_with('-') => Err(anyhow!(
+            "the action must start with an action name, not `{name}`; see list_actions"
+        )),
+        Some(_) => Ok(words),
     }
-    Ok(words)
+}
+
+pub fn action_name(text: &str) -> Result<String> {
+    let words = words_for_command_line(text)?;
+    let first_word = words.first().expect("at least one word");
+    let name = first_word.split(':').next().unwrap_or_default();
+    Ok(name.to_ascii_lowercase())
 }
 
 pub fn legacy_text_for(text: &str) -> Result<String> {
@@ -224,7 +235,9 @@ pub fn legacy_text_for(text: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompositorAction, legacy_text_for, split_words, words_for_command_line};
+    use super::{
+        CompositorAction, action_name, legacy_text_for, split_words, words_for_command_line,
+    };
     use serde_json::json;
 
     #[test]
@@ -310,6 +323,27 @@ mod tests {
         assert_eq!(words("spawn sh -c 'echo hi'"), ["spawn", "sh -c 'echo hi'"]);
         assert_eq!(words("spawn:kitty --hold"), ["spawn", "kitty --hold"]);
         assert!(words_for_command_line("   ").is_err());
+    }
+
+    #[test]
+    fn actions_cannot_start_with_an_option_that_hides_the_real_name() {
+        for text in ["-- spawn kitty", "--json spawn kitty", "-x:spawn kitty"] {
+            assert!(
+                words_for_command_line(text).is_err(),
+                "{text:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_action_name_is_read_after_quotes_and_escapes_are_removed() {
+        assert_eq!(action_name("'spawn' kitty").unwrap(), "spawn");
+        assert_eq!(action_name("sp\"\"awn kitty").unwrap(), "spawn");
+        assert_eq!(action_name("\"SPAWN:kitty\"").unwrap(), "spawn");
+        assert_eq!(
+            action_name("workspace-switch:2/DP-1").unwrap(),
+            "workspace-switch"
+        );
     }
 
     #[test]

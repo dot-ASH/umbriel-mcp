@@ -241,7 +241,7 @@ fn setting_that_always_asks(key: &str, value: &serde_json::Value) -> Option<&'st
             Some("this setting can start programs or load files")
         }
         setting::Policy::WeakensSecurity => Some("this setting can weaken a security check"),
-        setting::Policy::TakesAnAction if value.as_str().is_some_and(profile::is_spawn_action) => {
+        setting::Policy::TakesAnAction if profile::value_holds_spawn_action(value) => {
             Some("it starts a program")
         }
         _ => None,
@@ -895,8 +895,8 @@ impl UmbrielServer {
                     self.profile
                 )))
             }
-            setting::Policy::TakesAnAction => match value.and_then(serde_json::Value::as_str) {
-                Some(action) => self.profile.permit_action(tool, action).map_err(refused),
+            setting::Policy::TakesAnAction => match value {
+                Some(value) => self.profile.permit_actions_in(tool, value).map_err(refused),
                 None => Ok(()),
             },
             _ => Ok(()),
@@ -1218,6 +1218,7 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<RawAction>,
     ) -> Result<String, ErrorData> {
+        actions::words_for_command_line(&request.action).map_err(failed)?;
         self.profile
             .permit_action("run_action", &request.action)
             .map_err(refused)?;

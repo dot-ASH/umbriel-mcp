@@ -267,17 +267,23 @@ pub fn plan_remove(config: &str, list: &str, position: usize) -> Result<PlannedR
 
 const KEYBOARD_DEVICE_FIELDS: [&str; 4] = ["layout", "variant", "model", "options"];
 
+fn holds_a_command(value: &Value) -> bool {
+    match value {
+        Value::String(command) => !command.value().trim().is_empty(),
+        Value::Array(items) => items.iter().any(holds_a_command),
+        Value::InlineTable(table) => table.iter().any(|(_, item)| holds_a_command(item)),
+        _ => false,
+    }
+}
+
 pub fn needs_full_profile(list: &str, fields: &[(String, Value)]) -> Option<&'static str> {
     if list == "security_context_rule" {
         return Some("security context rules decide which protocols sandboxed apps may use");
     }
     let spawns = list == "scratchpad"
-        && fields.iter().any(|(field, value)| {
-            field == "spawn_when_empty"
-                && value
-                    .as_str()
-                    .is_some_and(|command| !command.trim().is_empty())
-        });
+        && fields
+            .iter()
+            .any(|(field, value)| field == "spawn_when_empty" && holds_a_command(value));
     spawns.then_some("a scratchpad's spawn_when_empty starts a program")
 }
 
@@ -353,7 +359,10 @@ pub fn prepare_remove(list: &str, position: usize) -> Result<PreparedChange> {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_fields, flatten_rule, plan_add, plan_remove, plan_replace, rule_lists};
+    use super::{
+        checked_fields, flatten_rule, needs_full_profile, plan_add, plan_remove, plan_replace,
+        rule_lists,
+    };
     use serde_json::{Value as Json, json};
     use toml_edit::Value;
 
@@ -552,5 +561,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("has no layer_rule entries"), "{error}");
+    }
+
+    #[test]
+    fn a_scratchpad_command_given_as_a_list_still_needs_the_full_profile() {
+        let command_list: Value = ["kitty", "--class", "scratch"].into_iter().collect();
+        let fields = vec![("spawn_when_empty".to_owned(), command_list)];
+        assert!(needs_full_profile("scratchpad", &fields).is_some());
+        let empty_list: Value = Vec::<&str>::new().into_iter().collect();
+        let fields = vec![("spawn_when_empty".to_owned(), empty_list)];
+        assert!(needs_full_profile("scratchpad", &fields).is_none());
     }
 }

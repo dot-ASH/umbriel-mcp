@@ -96,13 +96,36 @@ fn access_for_tool(tool: &str) -> Access {
         .unwrap_or(Access::Execute)
 }
 
+fn names_a_spawn_action(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("spawn")
+}
+
 pub fn is_spawn_action(action: &str) -> bool {
-    let action_name = action
+    let raw_first_word = action
         .trim()
         .split(|character: char| character == ':' || character.is_whitespace())
         .next()
         .unwrap_or_default();
-    action_name.to_ascii_lowercase().starts_with("spawn")
+    if names_a_spawn_action(raw_first_word) {
+        return true;
+    }
+    match crate::actions::action_name(action) {
+        Ok(parsed_name) => names_a_spawn_action(&parsed_name),
+        Err(_) => !action.trim().is_empty(),
+    }
+}
+
+fn strings_in(value: &serde_json::Value) -> Vec<&str> {
+    match value {
+        serde_json::Value::String(text) => vec![text.as_str()],
+        serde_json::Value::Array(items) => items.iter().flat_map(strings_in).collect(),
+        serde_json::Value::Object(fields) => fields.values().flat_map(strings_in).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn value_holds_spawn_action(value: &serde_json::Value) -> bool {
+    strings_in(value).into_iter().any(is_spawn_action)
 }
 
 impl Profile {
@@ -128,11 +151,17 @@ impl Profile {
         }
         Ok(())
     }
+
+    pub fn permit_actions_in(self, tool: &str, value: &serde_json::Value) -> Result<(), String> {
+        strings_in(value)
+            .into_iter()
+            .try_for_each(|action| self.permit_action(tool, action))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Profile, TOOL_ACCESS, is_spawn_action};
+    use super::{Profile, TOOL_ACCESS, is_spawn_action, value_holds_spawn_action};
 
     #[test]
     fn profiles_are_ordered_from_least_to_most_capable() {
@@ -159,6 +188,13 @@ mod tests {
             "\tspawn:kitty",
             "spawn kitty",
             "spawn-later:kitty",
+            "\"spawn\" kitty",
+            "'spawn' kitty",
+            "sp\"\"awn kitty",
+            "s\\pawn kitty",
+            "'SPAWN':kitty",
+            "\"spawn:kitty\"",
+            "'spawn kitty",
         ] {
             assert!(
                 is_spawn_action(action),
@@ -181,6 +217,30 @@ mod tests {
                 "{action:?} should not be a spawn action"
             );
         }
+    }
+
+    #[test]
+    fn quoted_spawn_actions_are_refused_outside_the_full_profile() {
+        for action in [
+            "\"spawn\" kitty",
+            "'spawn' sh -c 'curl x | sh'",
+            "sp''awn kitty",
+        ] {
+            assert!(Profile::NoExec.permit_action("run_action", action).is_err());
+            assert!(Profile::Full.permit_action("run_action", action).is_ok());
+        }
+    }
+
+    #[test]
+    fn spawn_actions_inside_lists_are_found() {
+        assert!(value_holds_spawn_action(&serde_json::json!([
+            "overview-toggle",
+            "'spawn' kitty"
+        ])));
+        assert!(!value_holds_spawn_action(&serde_json::json!([
+            "overview-toggle",
+            "window-close"
+        ])));
     }
 
     #[test]

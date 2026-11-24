@@ -260,6 +260,11 @@ fn no_exec_profile_refuses_every_spawn_form_through_run_action() {
         "spawn kitty",
         "spawn",
         "Spawn:sh -c 'id'",
+        "\"spawn\" kitty",
+        "'spawn' sh -c 'id'",
+        "sp''awn kitty",
+        "s\\pawn kitty",
+        "'spawn:kitty'",
     ] {
         let response = server.call_tool("run_action", json!({"action":action}));
         assert_refused_by_profile(&response, "no-exec");
@@ -269,6 +274,17 @@ fn no_exec_profile_refuses_every_spawn_form_through_run_action() {
         Vec::<String>::new(),
         "no spawn action may reach the compositor"
     );
+}
+
+#[test]
+fn a_quoted_spawn_through_run_action_still_asks_before_starting() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut server = McpProcess::start_with_profile(&fake.path, "full");
+
+    let response = server.call_tool("run_action", json!({"action":"'spawn' kitty"}));
+
+    assert!(launch_code(&response).is_some(), "{response}");
+    assert_eq!(compositor_actions(&fake), Vec::<String>::new());
 }
 
 #[test]

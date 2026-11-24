@@ -3,8 +3,15 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const SERVER_TOOL_PREFIX = "mcp__umbriel__";
 const APPLY_CONFIG_CHANGE = `${SERVER_TOOL_PREFIX}apply_config_change`;
 const CONFIRM_LAUNCH = `${SERVER_TOOL_PREFIX}confirm_launch`;
-const CONFIRMATION_CODE = /confirmation "([0-9a-f]+)"/;
+const CONFIRMATION_CODE = /confirmation "([0-9a-f]+)"/g;
 const INSTRUCTIONS_START = "\n\nOnly after";
+
+const TOOLS_THAT_HOLD_A_LAUNCH = new Set(["launch_app", "run_action"].map((tool) => SERVER_TOOL_PREFIX + tool));
+const TOOLS_THAT_HOLD_A_CONFIG_CHANGE = new Set(
+  ["set_keybind", "remove_keybind", "set_option", "reset_option", "add_rule", "replace_rule", "remove_rule"].map(
+    (tool) => SERVER_TOOL_PREFIX + tool,
+  ),
+);
 
 type Held = { kind: "config" | "launch"; preview: string };
 
@@ -29,11 +36,33 @@ function textOf(content: unknown): string {
     .join("\n");
 }
 
-function previewIn(text: string): string {
+function kindHeldBy(toolName: string): Held["kind"] | undefined {
+  if (TOOLS_THAT_HOLD_A_LAUNCH.has(toolName)) return "launch";
+  if (TOOLS_THAT_HOLD_A_CONFIG_CHANGE.has(toolName)) return "config";
+  return undefined;
+}
+
+function codeIssuedIn(text: string): string | undefined {
+  const instructions = text.slice(text.lastIndexOf(INSTRUCTIONS_START));
+  const codes = [...instructions.matchAll(CONFIRMATION_CODE)].map((match) => match[1]);
+  return codes.length === 1 ? codes[0] : undefined;
+}
+
+function previewIn(text: string): string | undefined {
   const start = text.indexOf("\n\n");
   const end = text.lastIndexOf(INSTRUCTIONS_START);
-  if (start < 0 || end <= start) return text;
+  if (start < 0 || end <= start) return undefined;
   return text.slice(start + 2, end).trim();
+}
+
+function showingHiddenCharacters(preview: string): string {
+  return preview.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, (character) =>
+    `\\u{${character.codePointAt(0)!.toString(16)}}`,
+  );
+}
+
+function onOneLine(command: string): string {
+  return command.replace(/\n/g, "\\n").replace(/\t/g, "\\t");
 }
 
 function instructionsForTheModel(held: Held, code: string): string {
@@ -51,14 +80,14 @@ export default function umbrielApproval(pi: ExtensionAPI) {
   const held = new Map<string, Held>();
 
   pi.on("tool_result", async (event) => {
-    if (!event.toolName.startsWith(SERVER_TOOL_PREFIX) || event.isError) return;
+    const kind = kindHeldBy(event.toolName);
+    if (!kind || event.isError) return;
     const text = textOf(event.content);
-    const code = text.match(CONFIRMATION_CODE)?.[1];
-    if (!code || !text.includes(INSTRUCTIONS_START)) return;
-    const entry: Held = {
-      kind: text.includes("confirm_launch") ? "launch" : "config",
-      preview: previewIn(text),
-    };
+    const code = codeIssuedIn(text);
+    const preview = previewIn(text);
+    if (!code || preview === undefined || held.has(code)) return;
+    const shown = showingHiddenCharacters(preview);
+    const entry: Held = { kind, preview: kind === "launch" ? onOneLine(shown) : shown };
     held.set(code, entry);
     return {
       content: [{ type: "text", text: `${entry.preview}\n\n${instructionsForTheModel(entry, code)}` }],
@@ -78,9 +107,17 @@ export default function umbrielApproval(pi: ExtensionAPI) {
       return { block: true, reason: `pi has no dialog in this mode to ask the user, so ${nothingDone}.` };
     }
     const code = String(input.confirmation ?? "").trim();
-    const preview =
-      held.get(code)?.preview ??
-      `(no preview was seen for confirmation code ${code}; it may be from an earlier session)`;
+    const entry = held.get(code);
+    const expectedKind: Held["kind"] = launching ? "launch" : "config";
+    if (!entry || entry.kind !== expectedKind) {
+      return {
+        block: true,
+        reason:
+          `pi never showed what confirmation code ${code} is for, so it cannot ask the user about it ` +
+          `and ${nothingDone}. Make the request again to get a new code.`,
+      };
+    }
+    const preview = entry.preview;
 
     if (launching) {
       const choice = await ctx.ui.select(
