@@ -66,6 +66,30 @@ pub fn scratch_directory(purpose: &str) -> PathBuf {
     directory
 }
 
+pub fn logind_reporting(busctl_body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = scratch_directory("logind");
+    let busctl = directory.join("busctl");
+    std::fs::write(&busctl, format!("#!/bin/sh\n{busctl_body}\n")).expect("write fake busctl");
+    std::fs::set_permissions(&busctl, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake busctl executable");
+    directory
+}
+
+pub fn search_path_starting_with(directory: &Path) -> std::ffi::OsString {
+    let mut search_path = directory.as_os_str().to_owned();
+    if let Some(inherited) = std::env::var_os("PATH") {
+        search_path.push(":");
+        search_path.push(inherited);
+    }
+    search_path
+}
+
+fn logind_without_a_session() -> &'static Path {
+    static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+    DIRECTORY.get_or_init(|| logind_reporting("exit 1"))
+}
+
 pub fn error_message(response: &Value) -> String {
     response["error"]["message"]
         .as_str()
@@ -339,6 +363,11 @@ impl McpProcess {
         command
             .args(args)
             .env("WAYLAND_DISPLAY", "umbriel-mcp-test-no-display")
+            .env(
+                "PATH",
+                search_path_starting_with(logind_without_a_session()),
+            )
+            .env("XDG_CONFIG_HOME", scratch_directory("no-user-config"))
             .envs(environment.iter().copied())
             .env("UMBRIEL_SOCKET", socket_path);
         Self::spawn(command, capabilities, approval_reply)

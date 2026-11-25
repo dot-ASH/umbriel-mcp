@@ -34,6 +34,19 @@ impl Rect {
             && other.bottom() <= self.bottom()
     }
 
+    pub fn intersection(&self, other: &Rect) -> Option<Rect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let width = self.right().min(other.right()) - x;
+        let height = self.bottom().min(other.bottom()) - y;
+        (width > 0 && height > 0).then_some(Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
     pub fn contains_point(&self, x: i64, y: i64) -> bool {
         x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
     }
@@ -154,14 +167,18 @@ pub fn things_drawn_over(window: &Value, windows: &[Value], layers: &[Value]) ->
         ));
     }
     let id = window.get("id").and_then(Value::as_str);
+    let is_tiled = |entry: &Value| {
+        flag(entry, "floating") != Some(true) && flag(entry, "fullscreen") != Some(true)
+    };
     let target_floats = flag(window, "floating") == Some(true);
     for other in windows {
         let same_workspace = other.get("workspace") == window.get("workspace");
         let drawn_above = flag(other, "fullscreen") == Some(true)
             || (flag(other, "floating") == Some(true) && !target_floats);
+        let tiles_overlap = is_tiled(window) && is_tiled(other);
         if other.get("id").and_then(Value::as_str) == id
             || !same_workspace
-            || !drawn_above
+            || !(drawn_above || tiles_overlap)
             || flag(other, "visible") == Some(false)
             || flag(other, "minimized") == Some(true)
         {
@@ -175,12 +192,15 @@ pub fn things_drawn_over(window: &Value, windows: &[Value], layers: &[Value]) ->
         }
         let name = other.get("app_id").and_then(Value::as_str).unwrap_or("?");
         let other_id = other.get("id").and_then(Value::as_str).unwrap_or("?");
-        found.push(covering(
-            format!("window {other_id} ({name})"),
-            other_rect,
-            &rect,
-            false,
-        ));
+        let description = if drawn_above {
+            format!("window {other_id} ({name})")
+        } else {
+            format!(
+                "window {other_id} ({name}), whose tile overlaps this window's reported size; \
+                 Umbriel clips each window to its own tile"
+            )
+        };
+        found.push(covering(description, other_rect, &rect, false));
     }
     found
 }
@@ -244,6 +264,22 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].hides_most_of_it && found[0].description.contains("session-menu"));
         assert!(!found[1].hides_most_of_it && found[1].description.contains("toast"));
+    }
+
+    #[test]
+    fn overlapping_tiles_are_reported_because_each_window_is_clipped_to_its_own_tile() {
+        let target = window(2883, true);
+        let neighbour = json!({"id": "n", "app_id": "librewolf", "workspace": "DP-1:1",
+                               "visible": true, "x": 1927, "y": 40, "w": 1906, "h": 600});
+        let side_by_side = json!({"id": "s", "app_id": "kitty", "workspace": "DP-1:1",
+                                  "visible": true, "x": 3783, "y": 40, "w": 50, "h": 600});
+
+        let found = things_drawn_over(&target, &[target.clone(), neighbour, side_by_side], &[]);
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].description.contains("librewolf") && found[0].description.contains("tile")
+        );
     }
 
     #[test]

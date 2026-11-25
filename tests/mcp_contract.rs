@@ -422,7 +422,12 @@ fn fake_tools_directory(
 ) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let directory = support::scratch_directory("tools");
-    for (name, script) in [("grim", grim_script), ("tesseract", tesseract_script)] {
+    let logind_without_a_session = Some("exit 1");
+    for (name, script) in [
+        ("grim", grim_script),
+        ("tesseract", tesseract_script),
+        ("busctl", logind_without_a_session),
+    ] {
         if let Some(script) = script {
             let path = directory.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write fake tool");
@@ -2102,11 +2107,39 @@ fn focus_that_never_arrives_is_reported_as_an_error() {
         message.contains("window-b did not receive keyboard focus"),
         "{message}"
     );
-    assert!(message.contains("locked"), "{message}");
+    assert!(message.contains("menu, dialog or panel"), "{message}");
     assert!(
         message.contains("window-a"),
         "should name the window that still has focus: {message}"
     );
+}
+
+#[test]
+fn focus_lost_to_the_pointer_suggests_warping_the_cursor_when_focus_follows_the_mouse() {
+    let mut replies = canned_replies();
+    replies.insert(
+        "focused-window".to_string(),
+        json!({"ok": {"id": "window-a", "active": true, "focused": true}}),
+    );
+    let fake = FakeUmbriel::start_with_focus(replies, Focus::Never);
+    let config_home = support::scratch_directory("config-home");
+    std::fs::create_dir_all(config_home.join("umbriel")).expect("create config folder");
+    std::fs::write(
+        config_home.join("umbriel/config.toml"),
+        "[input.focus]\nfollows_mouse = true\n",
+    )
+    .expect("write config");
+    let mut server = McpProcess::start_with_environment(
+        &fake.path,
+        &[],
+        &[("XDG_CONFIG_HOME", config_home.as_os_str())],
+    );
+
+    let response = server.call_tool("focus_window", json!({"window_id":"window-b"}));
+
+    let message = error_message(&response);
+    assert!(message.contains("follows the mouse"), "{message}");
+    assert!(message.contains("warp_cursor: true"), "{message}");
 }
 
 #[test]
@@ -2765,6 +2798,192 @@ fn typing_for_a_window_without_focus_is_refused_and_names_who_has_focus() {
     );
 }
 
+fn desktop_where_no_window_holds_the_keyboard() -> HashMap<String, Value> {
+    let mut replies = desktop_with_a_hidden_window();
+    replies.insert(
+        "windows".to_owned(),
+        json!({"ok": [
+            { "id": "zen-1", "app_id": "zen", "title": "HRMS — Zen Browser", "output": "HDMI-A-1",
+              "workspace": "HDMI-A-1:1", "focused": true, "active": false, "visible": true,
+              "x": 7, "y": 35, "w": 1906, "h": 1038 },
+            { "id": "chat", "app_id": "teams", "title": "Teams", "output": "DP-1",
+              "workspace": "DP-1:3", "focused": false, "active": false, "visible": false,
+              "x": 1932, "y": 35, "w": 1896, "h": 1038 }
+        ]}),
+    );
+    replies
+}
+
+fn start_with_logind(fake: &FakeUmbriel, busctl_body: &str) -> McpProcess {
+    let logind = support::logind_reporting(busctl_body);
+    let runtime = support::scratch_directory("no-display");
+    let path = format!("{}:/usr/bin", logind.display());
+    McpProcess::start_with_environment(
+        &fake.path,
+        &[],
+        &[
+            ("PATH", path.as_ref()),
+            ("XDG_RUNTIME_DIR", runtime.as_os_str()),
+        ],
+    )
+}
+
+fn input_state_of(server: &mut McpProcess) -> Value {
+    let reported = server.call_tool("input_state", json!({}));
+    serde_json::from_str(&text_content(&reported)).expect("input_state returns JSON")
+}
+
+#[test]
+fn typing_is_refused_when_umbriel_remembers_a_window_that_does_not_hold_the_keyboard() {
+    let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
+    let mut server = start_with_logind(&fake, "exit 1");
+
+    let typed = server.call_tool(
+        "type_text",
+        json!({"text": "hunter2", "window_id": "zen-1"}),
+    );
+
+    let message = error_message(&typed);
+    assert!(message.contains("nothing was typed"), "{message}");
+    assert!(message.contains("locked"), "{message}");
+}
+
+#[test]
+fn a_locked_session_is_named_and_focus_window_does_not_try_to_focus() {
+    let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
+    let mut server = start_with_logind(&fake, "echo 'b true'");
+
+    let focused = server.call_tool("focus_window", json!({"window_id": "chat"}));
+    let state = input_state_of(&mut server);
+
+    let message = error_message(&focused);
+    assert!(message.contains("session is locked"), "{message}");
+    assert!(message.contains("lock screen"), "{message}");
+    assert_eq!(compositor_actions(&fake), Vec::<String>::new());
+    assert_eq!(state["session_locked"], true);
+    assert_eq!(state["keyboard_focus"]["kind"], "lock_screen");
+}
+
+#[test]
+fn input_state_names_the_layer_holding_the_keyboard_and_what_umbriel_cannot_tell() {
+    let mut replies = desktop_with_a_hidden_window();
+    replies.insert(
+        "layers".to_owned(),
+        json!({"ok": [
+            { "layer": "top", "namespace": "bar", "output": "DP-1", "mapped": true,
+              "keyboard_interactivity": "none", "focused": false,
+              "x": 1920, "y": 0, "w": 1920, "h": 30 },
+            { "layer": "overlay", "namespace": "session-menu", "output": "DP-1", "mapped": true,
+              "keyboard_interactivity": "exclusive", "focused": true,
+              "x": 2600, "y": 300, "w": 500, "h": 400 }
+        ]}),
+    );
+    replies.insert(
+        "subscribe".to_owned(),
+        json!({"event": "overview", "data": {"open": true}}),
+    );
+    let fake = FakeUmbriel::start(replies);
+    let mut server = start_with_logind(&fake, "echo 'b false'");
+
+    let state = input_state_of(&mut server);
+    let focused = server.call_tool("focus_window", json!({"window_id": "zen-1"}));
+
+    assert_eq!(state["session_locked"], false);
+    assert_eq!(state["keyboard_focus"]["kind"], "layer");
+    assert_eq!(state["keyboard_focus"]["namespace"], "session-menu");
+    assert_eq!(
+        state["exclusive_keyboard_layers"][0]["namespace"],
+        "session-menu"
+    );
+    assert_eq!(state["overview_open"], true);
+    let unreported = state["not_reported_by_umbriel"].to_string();
+    assert!(unreported.contains("grab"), "{unreported}");
+    let message = error_message(&focused);
+    assert!(message.contains("session-menu"), "{message}");
+    assert_eq!(compositor_actions(&fake), Vec::<String>::new());
+}
+
+fn desktop_with_a_window_running_off_a_dwindle_workspace() -> HashMap<String, Value> {
+    let tile = |id: &str, app_id: &str, x: i64, w: i64, active: bool| {
+        json!({"id": id, "app_id": app_id, "title": app_id, "output": "DP-1",
+               "workspace": "DP-1:5", "visible": true, "floating": false, "fullscreen": false,
+               "minimized": false, "active": active, "focused": active,
+               "x": x, "y": 35, "w": w, "h": 1038})
+    };
+    HashMap::from([
+        (
+            "windows".to_owned(),
+            json!({"ok": [
+                tile("librewolf", "librewolf", 1927, 1906, true),
+                tile("rose", "blue-rose", 2883, 1280, false)
+            ]}),
+        ),
+        (
+            "outputs".to_owned(),
+            json!({"ok": [{"name": "DP-1", "position": {"x": 1920, "y": 0},
+                           "logical_size": {"width": 1920, "height": 1080}}]}),
+        ),
+        (
+            "workspaces".to_owned(),
+            json!({"ok": [{"id": "DP-1:5", "name": "5", "output": "DP-1", "active": true,
+                           "focused": true, "layout": "dwindle"}]}),
+        ),
+    ])
+}
+
+#[test]
+fn a_point_past_the_monitor_edge_of_a_dwindle_tile_is_refused_without_suggesting_focus() {
+    let fake = FakeUmbriel::start(desktop_with_a_window_running_off_a_dwindle_workspace());
+    let mut server = start_with_logind(&fake, "exit 1");
+
+    let clicked = server.call_tool(
+        "mouse_click",
+        json!({"window_id": "rose", "x": 1000, "y": 660}),
+    );
+
+    let message = error_message(&clicked);
+    assert!(message.contains("past the edge of DP-1"), "{message}");
+    assert!(message.contains("dwindle"), "{message}");
+    assert!(message.contains("x 0 to 956"), "{message}");
+    assert!(!message.contains("focus_window"), "{message}");
+}
+
+#[test]
+fn a_point_where_two_tiles_overlap_is_refused_because_it_may_land_on_the_other_window() {
+    let fake = FakeUmbriel::start(desktop_with_a_window_running_off_a_dwindle_workspace());
+    let mut server = start_with_logind(&fake, "exit 1");
+
+    let moved = server.call_tool(
+        "mouse_move",
+        json!({"window_id": "rose", "x": 900, "y": 700}),
+    );
+
+    let message = error_message(&moved);
+    assert!(message.contains("librewolf"), "{message}");
+    assert!(message.contains("tile"), "{message}");
+}
+
+#[test]
+fn fullscreen_for_a_window_without_focus_is_refused_and_toggles_nothing() {
+    let (fake, mut server) = start_input_test();
+
+    let toggled = server.call_tool("toggle_fullscreen", json!({"window_id": "chat"}));
+
+    let message = error_message(&toggled);
+    assert!(message.contains("nothing was toggled"), "{message}");
+    assert!(message.contains("zen-1"), "{message}");
+    assert_eq!(compositor_actions(&fake), Vec::<String>::new());
+}
+
+#[test]
+fn fullscreen_for_the_focused_window_is_toggled() {
+    let (fake, mut server) = start_input_test();
+
+    server.call_tool("toggle_fullscreen", json!({"window_id": "zen-1"}));
+
+    assert_eq!(compositor_actions(&fake), vec!["window-toggle-fullscreen"]);
+}
+
 #[test]
 fn typing_for_the_focused_window_passes_the_focus_check() {
     let (_fake, mut server) = start_input_test();
@@ -3168,6 +3387,13 @@ fn desktop_with_scrolling_and_overlays(layers: Value) -> HashMap<String, Value> 
         ),
         ("layers".to_owned(), json!({ "ok": layers })),
         ("focused-window".to_owned(), json!({"ok": {"id": "editor"}})),
+        (
+            "workspaces".to_owned(),
+            json!({"ok": [
+                { "id": "DP-1:1", "output": "DP-1", "active": true, "layout": "scrolling" },
+                { "id": "HDMI-A-1:3", "output": "HDMI-A-1", "active": false, "layout": "scrolling" }
+            ]}),
+        ),
     ])
 }
 

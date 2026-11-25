@@ -316,10 +316,17 @@ separate from the one for config changes, and a new session asks again.
 ## Tools
 
 **Inspection** — `list_windows`, `list_workspaces`, `list_outputs`, `get_active_window`,
-`list_layers`. Window and monitor listings are brief by default: id, app, title, place, size,
+`list_layers`, `input_state`. Window and monitor listings are brief by default: id, app, title, place, size,
 workspace and `has_keyboard_focus` for windows; name, position, size, current mode, scale and
 workspace for monitors. Pass `detail: true` for every field Umbriel reports, including every
-display mode.
+display mode. `has_keyboard_focus` comes from the window Umbriel actually activates, so it is
+false everywhere while the screen is locked or a launcher holds the keyboard.
+
+`input_state` tells "blocked" apart from "nothing happened": whether the session is locked
+(from logind), which window, layer surface or lock screen holds the keyboard, layer surfaces
+that take the keyboard exclusively, whether the overview is open and whether focus follows the
+mouse. Umbriel does not report pointer grabs, pointer constraints, shortcut inhibitors, input
+capture sessions or the surface under the pointer, and the tool says so.
 
 **Window and workspace control** — `switch_workspace`, `focus_window`, `close_window`,
 `kill_window`, `move_window_to_workspace`, `toggle_fullscreen`, `toggle_floating`,
@@ -330,12 +337,19 @@ display mode.
 desktop at the same time; the server tells agents to ask before taking over. To keep input
 where it was meant to go:
 
-- `type_text` and `key_press` take a `window_id`: if that window does not have keyboard focus,
-  nothing is typed and the error names the window that does.
+- `type_text`, `key_press` and `toggle_fullscreen` take a `window_id`: if that window does not
+  have keyboard focus, nothing is done and the error names what has it, including the lock
+  screen.
+- `focus_window` refuses at once while the session is locked or a layer surface holds the
+  keyboard exclusively. When focus does not arrive, it says why; with focus following the
+  mouse, the window under the pointer can take focus straight back, and `warp_cursor: true`
+  avoids that.
 - `mouse_click`, `mouse_move`, `mouse_scroll` and `mouse_drag` take a `window_id` with `x` and
   `y` counted from that window's top-left corner. A window that is not on screen, a point
-  outside it, a point scrolled out of view, or a point covered by a menu, overlay or floating
-  window is refused, so the pointer never lands on something else.
+  outside it, a point scrolled out of view or past the monitor's edge, or a point covered by a
+  menu, overlay, floating window or an overlapping tile is refused, so the pointer never lands
+  on something else. Umbriel reports a window's own size, which can be larger than its tile;
+  the part outside the tile cannot receive the pointer.
 - After typing, pressing, clicking or dragging, the result says which window has keyboard
   focus.
 

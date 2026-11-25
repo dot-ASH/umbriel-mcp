@@ -15,6 +15,7 @@ mod register;
 mod rules;
 mod saving;
 mod screen;
+mod seat;
 mod setting;
 mod uninstall;
 mod update;
@@ -50,30 +51,48 @@ const DEFAULT_KEPT_BACKUPS: u32 = 5;
 const FOCUS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
-fn focused_window_id() -> Option<String> {
-    ipc::focused_window()
-        .ok()?
-        .get("id")?
-        .as_str()
-        .map(str::to_owned)
+fn who_holds_it(holder: &seat::KeyboardHolder) -> String {
+    match holder {
+        seat::KeyboardHolder::Nobody => "no window has it".to_owned(),
+        other => format!("{} has it", other.describe()),
+    }
 }
 
-fn wait_for_keyboard_focus(window_id: &str) -> anyhow::Result<String> {
+fn why_focus_did_not_move(holder: &seat::KeyboardHolder, pointer_was_warped: bool) -> String {
+    if let Some(reason) = holder.why_nothing_else_can_take_it() {
+        return format!("{}.", capitalized(reason));
+    }
+    if !pointer_was_warped && seat::focus_follows_mouse_in_user_config() == Some(true) {
+        return "Focus follows the mouse on this desktop, so the window under the pointer takes \
+                focus back as soon as the pointer moves; call focus_window with warp_cursor: \
+                true to put the pointer on the window as well."
+            .to_owned();
+    }
+    "A menu, dialog or panel may be holding focus.".to_owned()
+}
+
+fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    characters
+        .next()
+        .map(|first| first.to_uppercase().chain(characters).collect())
+        .unwrap_or_default()
+}
+
+fn wait_for_keyboard_focus(window_id: &str, pointer_was_warped: bool) -> anyhow::Result<String> {
     let deadline = std::time::Instant::now() + FOCUS_WAIT;
     loop {
-        let focused = focused_window_id();
-        if focused.as_deref() == Some(window_id) {
+        let holder = seat::keyboard_holder_now();
+        if holder.window_id() == Some(window_id) {
             return Ok(format!("ok: {window_id} now has keyboard focus"));
         }
         if std::time::Instant::now() >= deadline {
-            let holder = focused
-                .map(|id| format!("window {id} still has it"))
-                .unwrap_or_else(|| "no window has it".to_owned());
             return Err(anyhow::anyhow!(
-                "window {window_id} did not receive keyboard focus within {} seconds ({holder}). \
-                 The screen may be locked, or a menu, dialog or panel may be holding focus; \
-                 typing now would not reach {window_id}.",
-                FOCUS_WAIT.as_secs()
+                "window {window_id} did not receive keyboard focus within {} seconds ({}). {} \
+                 Typing now would not reach {window_id}.",
+                FOCUS_WAIT.as_secs(),
+                who_holds_it(&holder),
+                why_focus_did_not_move(&holder, pointer_was_warped)
             ));
         }
         std::thread::sleep(FOCUS_POLL);
@@ -81,63 +100,74 @@ fn wait_for_keyboard_focus(window_id: &str) -> anyhow::Result<String> {
 }
 
 fn focus_report() -> String {
-    match ipc::focused_window() {
-        Ok(window)
-            if window
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .is_some() =>
-        {
-            let field = |key: &str| {
-                window
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            format!(
-                "Keyboard focus is now on window {} ({}: {:?}).",
-                field("id"),
-                field("app_id"),
-                field("title")
-            )
+    match seat::keyboard_holder_now() {
+        seat::KeyboardHolder::Nobody => {
+            "No window has keyboard focus now; the screen may be locked.".to_owned()
         }
-        Ok(_) => "No window has keyboard focus now.".to_owned(),
-        Err(error) => format!("Could not read which window has focus: {error:#}."),
+        holder => format!("Keyboard focus is now on {}.", holder.describe()),
     }
 }
 
 fn require_keyboard_focus(window_id: &str, nothing_done: &str) -> Result<(), ErrorData> {
-    let focused = ipc::focused_window().map_err(failed)?;
-    let holder = focused.get("id").and_then(serde_json::Value::as_str);
-    if holder == Some(window_id) {
+    let holder = seat::keyboard_holder_now();
+    if holder.window_id() == Some(window_id) {
         return Ok(());
     }
-    let holder = match holder {
-        Some(id) => {
-            let field = |key: &str| {
-                focused
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            format!(
-                "window {id} ({}: {:?}) has it",
-                field("app_id"),
-                field("title")
-            )
-        }
-        None => "no window has it".to_owned(),
+    let advice = match holder.why_nothing_else_can_take_it() {
+        Some(reason) => format!("{}.", capitalized(reason)),
+        None => "Call focus_window first. If focus moved without you, the user may be using the \
+                 desktop: ask them before taking over."
+            .to_owned(),
     };
     Err(ErrorData::invalid_params(
         format!(
-            "window {window_id} does not have keyboard focus ({holder}), so {nothing_done}. Call \
-             focus_window first. If focus moved without you, the user may be using the desktop: \
-             ask them before taking over."
+            "window {window_id} does not have keyboard focus ({}), so {nothing_done}. {advice}",
+            who_holds_it(&holder)
         ),
         None,
     ))
+}
+
+fn point_past_the_output_edge(
+    window_id: &str,
+    placement: &ipc::WindowPlacement,
+    output_area: placement::Rect,
+    (x, y): (i64, i64),
+) -> String {
+    let output = placement.output.as_deref().unwrap_or("its monitor");
+    match placement.workspace_layout.as_deref() {
+        Some("scrolling") => format!(
+            "screen point ({x}, {y}) of window {window_id} is scrolled out of view; call \
+             focus_window to bring the window into view, then look again"
+        ),
+        layout => {
+            let layout = layout
+                .map(|name| format!("this {name} layout"))
+                .unwrap_or_else(|| "this layout".to_owned());
+            let window_area = placement::Rect {
+                x: placement.origin.0,
+                y: placement.origin.1,
+                width: placement.size.0,
+                height: placement.size.1,
+            };
+            let visible_part = match window_area.intersection(&output_area) {
+                Some(shown) => format!(
+                    "Its visible part is x {} to {}, y {} to {} in window coordinates; pick a \
+                     point inside it.",
+                    shown.x - window_area.x,
+                    shown.x + shown.width - 1 - window_area.x,
+                    shown.y - window_area.y,
+                    shown.y + shown.height - 1 - window_area.y
+                ),
+                None => "None of it is on the monitor.".to_owned(),
+            };
+            format!(
+                "screen point ({x}, {y}) of window {window_id} is past the edge of {output}: in \
+                 {layout} the window's reported size runs off the monitor, and nothing past the \
+                 edge can receive the pointer. {visible_part}"
+            )
+        }
+    }
 }
 
 fn refuse_unreachable_point(
@@ -153,13 +183,14 @@ fn refuse_unreachable_point(
              there; switch to its workspace or call focus_window first"
         ));
     }
-    if placement
-        .output_area
-        .is_some_and(|area| !area.contains_point(x, y))
+    if let Some(output_area) = placement.output_area
+        && !output_area.contains_point(x, y)
     {
-        return refusal(format!(
-            "screen point ({x}, {y}) of window {window_id} is scrolled out of view; call \
-             focus_window to bring the window into view, then look again"
+        return refusal(point_past_the_output_edge(
+            window_id,
+            placement,
+            output_area,
+            (x, y),
         ));
     }
     if let Some(cover) = placement
@@ -307,6 +338,12 @@ struct WorkspaceTarget {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WindowTarget {
     /// Window id from list_windows; omit to act on the focused window
+    window_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FocusedWindowGuard {
+    /// Only act if this window has keyboard focus; otherwise nothing is done
     window_id: Option<String>,
 }
 
@@ -1015,12 +1052,13 @@ impl UmbrielServer {
                         })
                 })
                 .collect();
-        let keyboard_focus = focused_window_id();
+        let keyboard_holder = seat::keyboard_holder_now();
+        let keyboard_focus = keyboard_holder.window_id();
         let outputs = ipc::listed("outputs");
         as_pretty_json(listing::shown(
             serde_json::Value::Array(kept),
             filter.detail.unwrap_or(false),
-            |window| listing::brief_window(window, keyboard_focus.as_deref(), &outputs),
+            |window| listing::brief_window(window, keyboard_focus, &outputs),
         ))
     }
 
@@ -1045,22 +1083,28 @@ impl UmbrielServer {
         ))
     }
 
-    #[tool(description = "Get the window that currently has focus on this desktop.")]
+    #[tool(
+        description = "Get the window that currently has focus on this desktop. has_keyboard_focus is false when the lock screen or a layer surface such as a launcher holds the keyboard instead; input_state says which."
+    )]
     fn get_active_window(
         &self,
         Parameters(request): Parameters<DetailRequest>,
     ) -> Result<String, ErrorData> {
         let focused = ipc::focused_window().map_err(failed)?;
         let outputs = ipc::listed("outputs");
-        let focused_id = focused
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+        let keyboard_holder = seat::keyboard_holder_now();
         as_pretty_json(listing::shown(
             focused,
             request.detail.unwrap_or(false),
-            |window| listing::brief_window(window, focused_id.as_deref(), &outputs),
+            |window| listing::brief_window(window, keyboard_holder.window_id(), &outputs),
         ))
+    }
+
+    #[tool(
+        description = "Report what can block input on this desktop: whether the session is locked, which window, layer surface or lock screen holds the keyboard, layer surfaces that take the keyboard exclusively, whether the overview is open and whether focus follows the mouse. Use it when focus_window, typing or a click had no effect, to tell \"blocked\" apart from \"nothing happened\". It also lists what Umbriel does not report, such as pointer grabs."
+    )]
+    fn input_state(&self) -> Result<String, ErrorData> {
+        as_pretty_json(seat::input_state())
     }
 
     #[tool(description = "List layer-shell surfaces such as bars, panels and wallpapers.")]
@@ -1089,20 +1133,31 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<FocusTarget>,
     ) -> Result<String, ErrorData> {
-        let verb = if target.warp_cursor.unwrap_or(false) {
+        let warp_cursor = target.warp_cursor.unwrap_or(false);
+        let verb = if warp_cursor {
             "window-focus-warp"
         } else {
             "window-focus"
         };
         let window_id = target.window_id.trim().to_owned();
+        let holder = seat::keyboard_holder_now();
+        if let Some(reason) = holder.why_nothing_else_can_take_it()
+            && holder != seat::KeyboardHolder::Nobody
+        {
+            return Err(failed(anyhow::anyhow!(
+                "did not focus window {window_id}: {reason} ({}).",
+                who_holds_it(&holder)
+            )));
+        }
         ipc::perform(&actions::CompositorAction::on_window(
             verb,
             Some(&window_id),
         ))
         .map_err(failed)?;
-        let waited = tokio::task::spawn_blocking(move || wait_for_keyboard_focus(&window_id))
-            .await
-            .map_err(|error| failed(anyhow::anyhow!("the focus check failed: {error}")))?;
+        let waited =
+            tokio::task::spawn_blocking(move || wait_for_keyboard_focus(&window_id, warp_cursor))
+                .await
+                .map_err(|error| failed(anyhow::anyhow!("the focus check failed: {error}")))?;
         waited.map_err(failed)
     }
 
@@ -1144,8 +1199,16 @@ impl UmbrielServer {
         ))
     }
 
-    #[tool(description = "Toggle fullscreen for the focused window.")]
-    fn toggle_fullscreen(&self) -> Result<String, ErrorData> {
+    #[tool(
+        description = "Toggle fullscreen for the focused window. Pass window_id to toggle only if that window has keyboard focus, so another window is never fullscreened by mistake."
+    )]
+    fn toggle_fullscreen(
+        &self,
+        Parameters(guard): Parameters<FocusedWindowGuard>,
+    ) -> Result<String, ErrorData> {
+        if let Some(id) = &guard.window_id {
+            require_keyboard_focus(id, "nothing was toggled")?;
+        }
         acted(actions::CompositorAction::plain("window-toggle-fullscreen"))
     }
 

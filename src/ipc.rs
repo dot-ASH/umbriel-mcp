@@ -188,6 +188,8 @@ pub struct WindowPlacement {
     pub shown_on_screen: bool,
     pub on_screen: crate::placement::OnScreen,
     pub output_area: Option<crate::placement::Rect>,
+    pub output: Option<String>,
+    pub workspace_layout: Option<String>,
     pub drawn_over: Vec<crate::placement::Covering>,
     pub title: Option<String>,
 }
@@ -214,6 +216,12 @@ pub fn window_placement(window_id: &str) -> Result<WindowPlacement> {
         .and_then(|name| crate::placement::output_rect(&outputs, name));
     let drawn_over =
         crate::placement::things_drawn_over(&matching, &all_windows, &listed("layers"));
+    let text_of =
+        |entry: &Value, key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
+    let workspace_layout = listed("workspaces")
+        .iter()
+        .find(|workspace| workspace.get("id") == matching.get("workspace"))
+        .and_then(|workspace| text_of(workspace, "layout"));
 
     let number = |key: &str| -> Result<i64> {
         matching
@@ -230,6 +238,8 @@ pub fn window_placement(window_id: &str) -> Result<WindowPlacement> {
         shown_on_screen: on_screen.any_part_shown(),
         on_screen,
         output_area,
+        output: text_of(&matching, "output"),
+        workspace_layout,
         drawn_over,
         title: matching
             .get("title")

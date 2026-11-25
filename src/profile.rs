@@ -57,6 +57,7 @@ pub const TOOL_ACCESS: &[(&str, Access)] = &[
     ("list_actions", Access::Observe),
     ("config_options", Access::Observe),
     ("read_config", Access::Observe),
+    ("input_state", Access::Observe),
     ("switch_workspace", Access::Control),
     ("focus_window", Access::Control),
     ("close_window", Access::Control),
