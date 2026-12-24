@@ -1,4 +1,5 @@
-use crate::screen::{self, Area, Capture, Fingerprint, TextMatch};
+use crate::screen::{self, Area, Capture, Fingerprint};
+use crate::text_search::TextMatch;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -87,17 +88,21 @@ impl Watcher {
         loop {
             let (shot, notes) = self.capture(area, max_width)?;
             attempts += 1;
-            let matches = screen::find_text(&shot.native_png, target)?;
-            if !matches.is_empty() {
+            let found = screen::search_text(&shot.native_png, target)?;
+            if !found.matches.is_empty() {
                 return Ok(TextWait::Found {
-                    matches,
+                    matches: found.matches,
                     shot: Box::new(shot),
                     notes,
                     after: started.elapsed(),
                 });
             }
             if started.elapsed() >= timeout {
-                return Ok(TextWait::NotFound { attempts });
+                return Ok(TextWait::NotFound {
+                    attempts,
+                    last_look: Box::new(shot),
+                    closest: found.closest,
+                });
             }
             std::thread::sleep(TEXT_POLL);
         }
@@ -168,6 +173,8 @@ pub enum TextWait {
     },
     NotFound {
         attempts: u32,
+        last_look: Box<Capture>,
+        closest: Vec<TextMatch>,
     },
 }
 

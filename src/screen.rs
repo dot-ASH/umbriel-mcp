@@ -1,9 +1,10 @@
 use crate::placement::OnScreen;
 use crate::window_capture::NativeCapture;
 use anyhow::{Context, Result, anyhow};
+use image::DynamicImage;
+use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat};
 use std::io::{Cursor, Write};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -11,8 +12,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MAX_WIDTH: u32 = 1024;
 const JPEG_QUALITY: u8 = 80;
-const MINIMUM_WORD_COLUMNS: usize = 12;
-const WORD_GAP_LIMIT_IN_LINE_HEIGHTS: f32 = 1.2;
 const FINGERPRINT_WIDTH: u32 = 256;
 const PIXEL_DIFFERENCE_THAT_COUNTS: u8 = 24;
 const CHANGED_PIXEL_SHARE: f64 = 0.0005;
@@ -466,15 +465,148 @@ pub fn capture(area: &Area, max_width: u32) -> Result<Capture> {
 
 const TESSERACT_INSTALL_ADVICE: &str = "run `umbriel-mcp doctor` to see what to install";
 
-fn grayscale_png(image_bytes: &[u8]) -> Result<Vec<u8>> {
-    let gray = DynamicImage::ImageLuma8(
-        image::load_from_memory(image_bytes)
-            .context("could not decode the image for text recognition")?
-            .to_luma8(),
-    );
+const UPSCALE_FOR_SMALL_TEXT: u32 = 2;
+const LARGEST_CAPTURE_TO_UPSCALE: u64 = 4_200_000;
+const MEDIAN_OF_A_DARK_THEME: u8 = 128;
+
+struct PreparedForOcr {
+    png: Vec<u8>,
+    upscaled_by: u32,
+}
+
+fn with_stretched_contrast(gray: &mut image::GrayImage) {
+    let (darkest, lightest) = gray
+        .pixels()
+        .fold((u8::MAX, u8::MIN), |(darkest, lightest), pixel| {
+            (darkest.min(pixel[0]), lightest.max(pixel[0]))
+        });
+    if lightest > darkest {
+        let range = f32::from(lightest - darkest);
+        for pixel in gray.pixels_mut() {
+            pixel[0] = ((f32::from(pixel[0] - darkest) / range) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn median_shade(gray: &image::GrayImage) -> u8 {
+    let mut counts = [0u64; 256];
+    for pixel in gray.pixels() {
+        counts[usize::from(pixel[0])] += 1;
+    }
+    let half = (u64::from(gray.width()) * u64::from(gray.height())).div_ceil(2);
+    let mut seen = 0;
+    for (shade, count) in counts.iter().enumerate() {
+        seen += count;
+        if seen >= half {
+            return shade as u8;
+        }
+    }
+    u8::MAX
+}
+
+const CATMULL_ROM_AT_A_QUARTER: [i32; 4] = [-9, 111, 29, -3];
+
+fn interpolated(taps: [u8; 4], weights: [i32; 4]) -> u8 {
+    let sum: i32 = taps
+        .iter()
+        .zip(weights)
+        .map(|(&tap, weight)| i32::from(tap) * weight)
+        .sum();
+    ((sum + 64) >> 7).clamp(0, 255) as u8
+}
+
+fn doubled_along(source: &[u8], tap: impl Fn(&[u8], isize) -> u8, into: &mut Vec<u8>) {
+    let [far, near, next, beyond] = CATMULL_ROM_AT_A_QUARTER;
+    for index in 0..source.len() as isize {
+        let at = |offset: isize| tap(source, index + offset);
+        into.push(interpolated(
+            [at(-2), at(-1), at(0), at(1)],
+            [beyond, next, near, far],
+        ));
+        into.push(interpolated(
+            [at(-1), at(0), at(1), at(2)],
+            [far, near, next, beyond],
+        ));
+    }
+}
+
+fn clamped_tap(source: &[u8], index: isize) -> u8 {
+    source[index.clamp(0, source.len() as isize - 1) as usize]
+}
+
+fn doubled(gray: &image::GrayImage) -> image::GrayImage {
+    let width = gray.width() as usize;
+    let mut wide = Vec::with_capacity(gray.as_raw().len() * 2);
+    for row in gray.as_raw().chunks_exact(width.max(1)) {
+        doubled_along(row, clamped_tap, &mut wide);
+    }
+    let wide_rows: Vec<&[u8]> = wide.chunks_exact((width * 2).max(1)).collect();
+    let last_row = wide_rows.len() as isize - 1;
+    let row_at = |index: isize| wide_rows[index.clamp(0, last_row) as usize];
+    let [far, near, next, beyond] = CATMULL_ROM_AT_A_QUARTER;
+    let mut pixels = Vec::with_capacity(wide.len() * 2);
+    for index in 0..wide_rows.len() as isize {
+        for (taps, weights) in [
+            (
+                [
+                    row_at(index - 2),
+                    row_at(index - 1),
+                    row_at(index),
+                    row_at(index + 1),
+                ],
+                [beyond, next, near, far],
+            ),
+            (
+                [
+                    row_at(index - 1),
+                    row_at(index),
+                    row_at(index + 1),
+                    row_at(index + 2),
+                ],
+                [far, near, next, beyond],
+            ),
+        ] {
+            pixels.extend(
+                (0..width * 2).map(|x| {
+                    interpolated([taps[0][x], taps[1][x], taps[2][x], taps[3][x]], weights)
+                }),
+            );
+        }
+    }
+    image::GrayImage::from_raw(gray.width() * 2, gray.height() * 2, pixels)
+        .expect("a doubled image has twice the width and height")
+}
+
+fn prepared_for_ocr(image_bytes: &[u8]) -> Result<PreparedForOcr> {
+    let mut gray = image::load_from_memory(image_bytes)
+        .context("could not decode the image for text recognition")?
+        .to_luma8();
+    with_stretched_contrast(&mut gray);
+    if median_shade(&gray) < MEDIAN_OF_A_DARK_THEME {
+        image::imageops::invert(&mut gray);
+    }
+    let pixels = u64::from(gray.width()) * u64::from(gray.height());
+    let upscaled_by = if pixels <= LARGEST_CAPTURE_TO_UPSCALE {
+        UPSCALE_FOR_SMALL_TEXT
+    } else {
+        1
+    };
+    if upscaled_by > 1 {
+        gray = doubled(&gray);
+    }
     let mut png = Vec::new();
-    gray.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)?;
-    Ok(png)
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    )
+    .write_image(
+        gray.as_raw(),
+        gray.width(),
+        gray.height(),
+        image::ExtendedColorType::L8,
+    )?;
+    Ok(PreparedForOcr { png, upscaled_by })
 }
 
 fn explain_tesseract_failure(stderr: &str) -> anyhow::Error {
@@ -488,8 +620,7 @@ fn explain_tesseract_failure(stderr: &str) -> anyhow::Error {
     }
 }
 
-fn tesseract(image_bytes: &[u8], extra: &[&str]) -> Result<String> {
-    let png = grayscale_png(image_bytes)?;
+fn tesseract(image: Vec<u8>, extra: &[&str]) -> Result<String> {
     let mut child = Command::new("tesseract")
         .args(["stdin", "stdout"])
         .args(extra)
@@ -499,7 +630,7 @@ fn tesseract(image_bytes: &[u8], extra: &[&str]) -> Result<String> {
         .spawn()
         .map_err(|cause| anyhow!("cannot run tesseract ({cause}); {TESSERACT_INSTALL_ADVICE}"))?;
     let mut stdin = child.stdin.take().context("tesseract has no stdin")?;
-    let writer = std::thread::spawn(move || stdin.write_all(&png));
+    let writer = std::thread::spawn(move || stdin.write_all(&image));
     let output = child
         .wait_with_output()
         .context("could not wait for tesseract")?;
@@ -513,178 +644,38 @@ fn tesseract(image_bytes: &[u8], extra: &[&str]) -> Result<String> {
 }
 
 pub fn read_text(image_bytes: &[u8]) -> Result<String> {
-    Ok(tesseract(image_bytes, &[])?.trim().to_string())
+    let prepared = prepared_for_ocr(image_bytes)?;
+    Ok(tesseract(prepared.png, &[])?.trim().to_string())
 }
 
-pub struct TextMatch {
-    pub text: String,
-    pub confidence: f32,
-    pub center_x: u32,
-    pub center_y: u32,
-}
-
-struct RecognisedWord {
-    text: String,
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-    confidence: f32,
-}
-
-impl RecognisedWord {
-    fn right(&self) -> f32 {
-        self.left + self.width
-    }
-
-    fn bottom(&self) -> f32 {
-        self.top + self.height
-    }
-
-    fn continues_phrase_of(&self, previous: &RecognisedWord) -> bool {
-        let line_height = self.height.max(previous.height);
-        let on_same_baseline = (self.top - previous.top).abs() <= line_height / 2.0;
-        let gap = self.left - previous.right();
-        on_same_baseline
-            && gap >= -line_height
-            && gap <= line_height * WORD_GAP_LIMIT_IN_LINE_HEIGHTS
-    }
-}
-
-fn recognised_words(tsv: &str) -> Vec<RecognisedWord> {
-    tsv.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let columns: Vec<&str> = line.split('\t').collect();
-            if columns.len() < MINIMUM_WORD_COLUMNS {
-                return None;
-            }
-            let text = columns[11].trim();
-            let number = |index: usize| columns[index].parse::<f32>().unwrap_or(-1.0);
-            let confidence = number(10);
-            if text.is_empty() || confidence < 0.0 {
-                return None;
-            }
-            Some(RecognisedWord {
-                text: text.to_owned(),
-                left: number(6),
-                top: number(7),
-                width: number(8),
-                height: number(9),
-                confidence,
-            })
-        })
-        .collect()
-}
-
-fn rows_top_to_bottom(mut words: Vec<RecognisedWord>) -> Vec<Vec<RecognisedWord>> {
-    words.sort_by(|a, b| a.top.total_cmp(&b.top));
-    let mut rows: Vec<Vec<RecognisedWord>> = Vec::new();
-    for word in words {
-        let joins_current_row = rows
-            .last()
-            .and_then(|row| row.first())
-            .is_some_and(|first| {
-                (word.top - first.top).abs() <= word.height.max(first.height) / 2.0
-            });
-        match rows.last_mut() {
-            Some(row) if joins_current_row => row.push(word),
-            _ => rows.push(vec![word]),
-        }
-    }
-    for row in &mut rows {
-        row.sort_by(|a, b| a.left.total_cmp(&b.left));
-    }
-    rows
-}
-
-fn phrases_in_reading_order(words: Vec<RecognisedWord>) -> Vec<Vec<RecognisedWord>> {
-    let mut phrases: Vec<Vec<RecognisedWord>> = Vec::new();
-    for word in rows_top_to_bottom(words).into_iter().flatten() {
-        match phrases.last_mut() {
-            Some(phrase)
-                if phrase
-                    .last()
-                    .is_some_and(|last| word.continues_phrase_of(last)) =>
-            {
-                phrase.push(word)
-            }
-            _ => phrases.push(vec![word]),
-        }
-    }
-    phrases
-}
-
-fn matches_in_phrase(phrase: &[RecognisedWord], wanted: &str) -> Vec<TextMatch> {
-    let mut joined = String::new();
-    let mut spans = Vec::new();
-    for word in phrase {
-        if !joined.is_empty() {
-            joined.push(' ');
-        }
-        let start = joined.len();
-        joined.push_str(&word.text.to_lowercase());
-        spans.push(start..joined.len());
-    }
-    joined
-        .match_indices(wanted)
-        .map(|(start, found)| {
-            let end = start + found.len();
-            let covered: Vec<&RecognisedWord> = phrase
-                .iter()
-                .zip(&spans)
-                .filter(|(_, span)| span.start < end && span.end > start)
-                .map(|(word, _)| word)
-                .collect();
-            let left = covered.iter().map(|w| w.left).fold(f32::MAX, f32::min);
-            let top = covered.iter().map(|w| w.top).fold(f32::MAX, f32::min);
-            let right = covered.iter().map(|w| w.right()).fold(f32::MIN, f32::max);
-            let bottom = covered.iter().map(|w| w.bottom()).fold(f32::MIN, f32::max);
-            let confidence =
-                covered.iter().map(|w| w.confidence).sum::<f32>() / covered.len() as f32;
-            TextMatch {
-                text: covered
-                    .iter()
-                    .map(|w| w.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                confidence,
-                center_x: ((left + right) / 2.0).max(0.0) as u32,
-                center_y: ((top + bottom) / 2.0).max(0.0) as u32,
-            }
-        })
-        .collect()
-}
-
-pub fn matches_in_tsv(tsv: &str, needle: &str) -> Vec<TextMatch> {
-    let wanted = needle
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    phrases_in_reading_order(recognised_words(tsv))
-        .iter()
-        .flat_map(|phrase| matches_in_phrase(phrase, &wanted))
-        .collect()
-}
-
-pub fn find_text(image_bytes: &[u8], needle: &str) -> Result<Vec<TextMatch>> {
-    let tsv = tesseract(image_bytes, &["--psm", "11", "tsv"])?;
-    Ok(matches_in_tsv(&tsv, needle))
+pub fn search_text(image_bytes: &[u8], needle: &str) -> Result<crate::text_search::Search> {
+    let prepared = prepared_for_ocr(image_bytes)?;
+    let tsv = tesseract(prepared.png, &["--psm", "11", "tsv"])?;
+    Ok(crate::text_search::search_tsv(
+        &tsv,
+        needle,
+        prepared.upscaled_by as f32,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Area, Capture, Fingerprint, Region, clock_time, find_text, matches_in_tsv, read_text,
-    };
+    use super::{Area, Capture, Fingerprint, Region, clock_time, read_text, search_text};
     use image::{DynamicImage, ImageFormat};
     use std::io::Cursor;
 
     const WIDE_UI_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/ocr-ui-wide.png");
+
+    fn find_text(
+        image_bytes: &[u8],
+        needle: &str,
+    ) -> anyhow::Result<Vec<crate::text_search::TextMatch>> {
+        search_text(image_bytes, needle).map(|found| found.matches)
+    }
+    const UNSAVED_CHANGES_DIALOG: &[u8] =
+        include_bytes!("../tests/fixtures/ocr-unsaved-changes-dialog.png");
+    const SMALL_SETTINGS_LABELS: &[u8] =
+        include_bytes!("../tests/fixtures/ocr-small-settings-labels.png");
 
     fn assert_near(actual: (u32, u32), expected: (u32, u32)) {
         let close = |a: u32, b: u32| a.abs_diff(b) <= 8;
@@ -692,25 +683,6 @@ mod tests {
             close(actual.0, expected.0) && close(actual.1, expected.1),
             "expected near {expected:?}, got {actual:?}"
         );
-    }
-
-    fn tsv_row(
-        left: u32,
-        top: u32,
-        width: u32,
-        height: u32,
-        confidence: i32,
-        word: &str,
-    ) -> String {
-        format!("5\t1\t1\t1\t1\t1\t{left}\t{top}\t{width}\t{height}\t{confidence}\t{word}")
-    }
-
-    fn tsv(rows: &[String]) -> String {
-        let header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
-        std::iter::once(header.to_owned())
-            .chain(rows.iter().cloned())
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 
     #[test]
@@ -776,56 +748,6 @@ mod tests {
 
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].text, "Settings");
-    }
-
-    #[test]
-    fn matches_come_from_each_occurrence_in_reading_order() {
-        let rows = tsv(&[
-            tsv_row(10, 10, 40, 12, 90, "Save"),
-            tsv_row(10, 100, 40, 12, 90, "Save"),
-        ]);
-
-        let found = matches_in_tsv(&rows, "save");
-
-        assert_eq!(found.len(), 2);
-        assert_eq!((found[0].center_x, found[0].center_y), (30, 16));
-        assert_eq!((found[1].center_x, found[1].center_y), (30, 106));
-    }
-
-    #[test]
-    fn adjacent_words_on_one_baseline_form_a_phrase_but_distant_ones_do_not() {
-        let rows = tsv(&[
-            tsv_row(10, 50, 40, 12, 80, "Open"),
-            tsv_row(54, 50, 30, 12, 90, "File"),
-            tsv_row(400, 50, 40, 12, 90, "Close"),
-        ]);
-
-        assert_eq!(matches_in_tsv(&rows, "open file").len(), 1);
-        assert!(matches_in_tsv(&rows, "file close").is_empty());
-    }
-
-    #[test]
-    fn a_phrase_match_reports_the_average_confidence_of_its_words() {
-        let rows = tsv(&[
-            tsv_row(10, 50, 40, 12, 80, "Open"),
-            tsv_row(54, 50, 30, 12, 90, "File"),
-        ]);
-
-        let found = matches_in_tsv(&rows, "Open File");
-
-        assert!((found[0].confidence - 85.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn unrecognised_rows_and_negative_confidence_are_ignored() {
-        let rows = tsv(&[
-            "4\t1\t1\t1\t1\t0\t10\t10\t100\t12\t-1\t".to_owned(),
-            tsv_row(10, 10, 40, 12, -1, "Save"),
-            "short\trow".to_owned(),
-            tsv_row(10, 40, 40, 12, 95, ""),
-        ]);
-
-        assert!(matches_in_tsv(&rows, "save").is_empty());
     }
 
     #[test]
@@ -899,37 +821,6 @@ mod tests {
         assert_eq!(clock_time(moment), "01:02:03.045 UTC");
     }
 
-    #[test]
-    fn a_dense_page_with_slightly_uneven_baselines_is_read_without_panicking() {
-        let mut tsv = String::from("header\n");
-        for index in 0..400u32 {
-            let top = index / 2 + (index % 7);
-            let left = (index * 37) % 1800;
-            tsv.push_str(&tsv_row(left, top, 30, 10, 90, &format!("w{index}")));
-            tsv.push('\n');
-        }
-        tsv.push_str(&tsv_row(900, 600, 40, 10, 95, "History"));
-        tsv.push('\n');
-
-        let found = matches_in_tsv(&tsv, "history");
-
-        assert_eq!(found.len(), 1);
-        assert_near((found[0].center_x, found[0].center_y), (920, 605));
-    }
-
-    #[test]
-    fn words_on_one_line_are_read_left_to_right_despite_uneven_baselines() {
-        let tsv = [
-            "header".to_owned(),
-            tsv_row(200, 102, 40, 12, 90, "File"),
-            tsv_row(100, 100, 40, 12, 90, "Open"),
-            tsv_row(150, 104, 40, 12, 90, "the"),
-        ]
-        .join("\n");
-
-        assert_eq!(matches_in_tsv(&tsv, "open the file").len(), 1);
-    }
-
     fn blank_png(width: u32, height: u32) -> Vec<u8> {
         let mut png = Vec::new();
         DynamicImage::new_rgb8(width, height)
@@ -959,5 +850,112 @@ mod tests {
 
         assert_eq!(capture.screen_point(10, 20), (22, 66));
         assert!(!capture.coordinate_note().contains("scaled"));
+    }
+
+    #[test]
+    fn labels_with_curly_apostrophes_ellipses_and_long_file_names_are_found_on_a_dark_dialog() {
+        for (target, expected_center) in [
+            ("Don't Save", (74, 220)),
+            ("Launch options...", (96, 91)),
+            (
+                "Quarterly Report v2.3 \u{2013} final.backup.docx",
+                (175, 311),
+            ),
+        ] {
+            let found = search_text(UNSAVED_CHANGES_DIALOG, target).expect("ocr");
+            assert!(!found.matches.is_empty(), "{target}: {:?}", found.closest);
+            assert_near(
+                (found.matches[0].center_x, found.matches[0].center_y),
+                expected_center,
+            );
+        }
+        let save = search_text(UNSAVED_CHANGES_DIALOG, "Save").expect("ocr");
+        assert_eq!(save.matches[0].text, "Save");
+    }
+
+    #[test]
+    fn small_grey_settings_labels_are_read_correctly() {
+        let text = read_text(SMALL_SETTINGS_LABELS).expect("ocr");
+        for label in [
+            "Keyboard shortcuts",
+            "Show hidden files",
+            "Sort folders before files",
+            "Restore defaults",
+        ] {
+            assert!(text.contains(label), "missing {label:?} in:\n{text}");
+        }
+        let found = search_text(SMALL_SETTINGS_LABELS, "Sort folders before files").expect("ocr");
+        assert_eq!(found.matches.len(), 1, "{:?}", found.closest);
+    }
+
+    #[test]
+    fn a_label_that_is_not_there_returns_the_closest_text_with_boxes() {
+        let found = search_text(UNSAVED_CHANGES_DIALOG, "Discard changes").expect("ocr");
+
+        assert!(found.matches.is_empty());
+        assert!(!found.closest.is_empty() && found.closest.len() <= 5);
+        assert!(found.closest.iter().all(|candidate| candidate.width > 0));
+    }
+
+    fn png_of(gray: image::GrayImage) -> Vec<u8> {
+        let mut png = Vec::new();
+        DynamicImage::ImageLuma8(gray)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    fn full_window_of_dialogs(light_theme: bool) -> Vec<u8> {
+        let dialog = image::load_from_memory(UNSAVED_CHANGES_DIALOG)
+            .unwrap()
+            .to_luma8();
+        let mut window = image::GrayImage::from_pixel(1906, 1038, image::Luma([36]));
+        for row in 0..3 {
+            for column in 0..2 {
+                image::imageops::replace(
+                    &mut window,
+                    &dialog,
+                    i64::from(column * 953),
+                    i64::from(row * 346),
+                );
+            }
+        }
+        if light_theme {
+            image::imageops::invert(&mut window);
+        }
+        png_of(window)
+    }
+
+    fn quickest_of_two(mut run: impl FnMut()) -> std::time::Duration {
+        (0..2)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                run();
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "measures OCR time on a full window; run with --ignored --nocapture on a quiet machine"]
+    fn reading_a_full_window_takes_at_most_twice_as_long_as_before() {
+        for light_theme in [false, true] {
+            let window = full_window_of_dialogs(light_theme);
+            let before = quickest_of_two(|| {
+                let grayscale_as_before =
+                    png_of(image::load_from_memory(&window).unwrap().to_luma8());
+                super::tesseract(grayscale_as_before, &["--psm", "11", "tsv"]).unwrap();
+            });
+            let now = quickest_of_two(|| {
+                search_text(&window, "Don't Save").unwrap();
+            });
+            let theme = if light_theme { "light" } else { "dark" };
+            println!("{theme} full window: before {before:.2?}, now {now:.2?}");
+            assert!(
+                now <= before * 2,
+                "{theme}: {now:.2?} is over twice {before:.2?}"
+            );
+        }
     }
 }

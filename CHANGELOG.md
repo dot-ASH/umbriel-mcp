@@ -4,6 +4,11 @@
 
 ### Breaking
 
+- `find_text_on_screen`, `click_text` and `wait_for_text` return matches best first (whole
+  label, then exact words, then inside a longer word, then similar), not purely in reading
+  order, and partial words inside a phrase (`ick bro`) no longer match. A miss names the closest
+  texts instead of a bare "no match".
+
 - Pointer results changed wording. `mouse_move` returns `moved the pointer at screen (x, y),
   over …` instead of `pointer at x,y`. `mouse_click` adds `, over …` after the screen point.
   `mouse_drag` names both points as `screen (x, y), over …`.
@@ -44,6 +49,15 @@
   of a black image or input sent to the lock screen.
 
 ### Added
+
+- OCR reads small and low-contrast text: captures are contrast-stretched, inverted when dark,
+  and upscaled 2x up to about two 1080p monitors' worth of pixels. On a full 1906x1038 window
+  this takes 1.1x (dark theme) to 1.9x (light theme) as long as before.
+- Text matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses, and long
+  targets (8 or more letters) match text that OCR misread slightly. Whole labels rank before the
+  same word inside a longer one.
+- `find_text_on_screen`, `click_text` and `wait_for_text` list up to five closest texts on a
+  miss, and every match and candidate carries its screen box, similarity and confidence.
 
 - Screenshots, OCR captures and settled `wait_for_change` pictures return a capture handle such
   as `c7`. `mouse_click`, `mouse_move`, `mouse_drag` and `mouse_scroll` take `capture` with `x`

@@ -20,6 +20,7 @@ mod saving;
 mod screen;
 mod seat;
 mod setting;
+mod text_search;
 mod uninstall;
 mod update;
 mod watching;
@@ -801,16 +802,81 @@ fn capture_facts(
     facts
 }
 
-fn match_facts(shot: &screen::Capture, matches: &[screen::TextMatch]) -> serde_json::Value {
-    serde_json::Value::Array(
-        matches
-            .iter()
-            .map(|hit| {
-                let (x, y) = shot.screen_point(hit.center_x, hit.center_y);
-                serde_json::json!({"text": hit.text, "confidence": hit.confidence, "x": x, "y": y})
-            })
-            .collect(),
-    )
+struct ScreenText<'a> {
+    found: &'a text_search::TextMatch,
+    center: (i64, i64),
+    top_left: (i64, i64),
+    size: (i64, i64),
+}
+
+impl<'a> ScreenText<'a> {
+    fn on(shot: &screen::Capture, found: &'a text_search::TextMatch) -> ScreenText<'a> {
+        let top_left = shot.screen_point(found.left, found.top);
+        let bottom_right = shot.screen_point(found.left + found.width, found.top + found.height);
+        ScreenText {
+            found,
+            center: shot.screen_point(found.center_x, found.center_y),
+            top_left,
+            size: (bottom_right.0 - top_left.0, bottom_right.1 - top_left.1),
+        }
+    }
+
+    fn facts(&self) -> serde_json::Value {
+        serde_json::json!({
+            "text": self.found.text,
+            "confidence": self.found.confidence,
+            "similarity": self.found.similarity,
+            "x": self.center.0, "y": self.center.1,
+            "left": self.top_left.0, "top": self.top_left.1,
+            "width": self.size.0, "height": self.size.1
+        })
+    }
+
+    fn described_as_candidate(&self) -> String {
+        format!(
+            "{:?} ({:.0}% alike, confidence {:.0}) at screen ({}, {}) in the box {},{} {}x{}",
+            self.found.text,
+            self.found.similarity * 100.0,
+            self.found.confidence,
+            self.center.0,
+            self.center.1,
+            self.top_left.0,
+            self.top_left.1,
+            self.size.0,
+            self.size.1
+        )
+    }
+
+    fn described_as_match(&self) -> String {
+        format!(
+            "{:?} confidence {:.0} at screen ({}, {})",
+            self.found.text, self.found.confidence, self.center.0, self.center.1
+        )
+    }
+}
+
+fn match_facts(shot: &screen::Capture, matches: &[text_search::TextMatch]) -> serde_json::Value {
+    matches
+        .iter()
+        .map(|found| ScreenText::on(shot, found).facts())
+        .collect()
+}
+
+fn miss_described(
+    target: &str,
+    area: &screen::Area,
+    shot: &screen::Capture,
+    closest: &[text_search::TextMatch],
+) -> String {
+    let missed = format!("no match for {target:?} in {}", area.describe());
+    if closest.is_empty() {
+        return format!("{missed}; no text was recognised there");
+    }
+    let candidates: Vec<String> = closest
+        .iter()
+        .map(|candidate| ScreenText::on(shot, candidate).described_as_candidate())
+        .collect();
+    format!("{missed}; closest: {}", candidates.join(", "))
 }
 
 fn input_block_unless_locked(nothing_done: &str) -> Result<seat::InputBlock, ErrorData> {
@@ -875,7 +941,9 @@ fn why_the_wait_was_quiet(area: &screen::Area) -> String {
 }
 
 fn marked_as_error(error: ErrorData) -> CallToolResponse {
-    CallToolResult::error(vec![ContentBlock::text(error.message)]).into()
+    let mut result = CallToolResult::error(vec![ContentBlock::text(error.message)]);
+    result.structured_content = error.data;
+    result.into()
 }
 
 fn with_facts(mut result: CallToolResult, facts: serde_json::Value) -> CallToolResult {
@@ -899,16 +967,10 @@ fn saved_note(saved_to: Option<&std::path::Path>) -> String {
         .unwrap_or_default()
 }
 
-fn matches_described(shot: &screen::Capture, matches: &[screen::TextMatch]) -> String {
+fn matches_described(shot: &screen::Capture, matches: &[text_search::TextMatch]) -> String {
     let mut lines: Vec<String> = matches
         .iter()
-        .map(|hit| {
-            let (x, y) = shot.screen_point(hit.center_x, hit.center_y);
-            format!(
-                "{:?} confidence {:.0} at screen ({x}, {y})",
-                hit.text, hit.confidence
-            )
-        })
+        .map(|found| ScreenText::on(shot, found).described_as_match())
         .collect();
     if !shot.shown_on_screen {
         lines.push(
@@ -2029,7 +2091,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Find text on screen and report absolute screen coordinates for each match. Pass window_id or region to search only there, which is faster and avoids matches elsewhere; \"no match\" comes back quickly instead of waiting. Icon-only buttons such as a close cross have no text to find. Coordinates are logical screen pixels."
+        description = "Find text on screen and report absolute screen coordinates for each match. Pass window_id or region to search only there, which is faster and avoids matches elsewhere; \"no match\" comes back quickly instead of waiting. Icon-only buttons such as a close cross have no text to find. Coordinates are logical screen pixels. Matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses (Don't Save finds Don’t Save, Launch options... finds Launch options…), and a target of 8 or more letters also matches text that OCR misread slightly. A whole label ranks before the same word inside a longer one. On a miss the result lists up to five closest texts with their boxes."
     )]
     fn find_text_on_screen(
         &self,
@@ -2041,23 +2103,27 @@ impl UmbrielServer {
             .watcher
             .capture(&area, screen::DEFAULT_MAX_WIDTH)
             .map_err(failed)?;
-        let found = screen::find_text(&shot.native_png, &request.target).map_err(failed)?;
-        let text = if found.is_empty() {
-            format!("no match for {:?} in {}", request.target, area.describe())
+        let found = screen::search_text(&shot.native_png, &request.target).map_err(failed)?;
+        let text = if found.matches.is_empty() {
+            miss_described(&request.target, &area, &shot, &found.closest)
         } else {
-            matches_described(&shot, &found)
+            matches_described(&shot, &found.matches)
         };
         Ok(noted_result(
             &block,
             with_facts(
                 CallToolResult::success(vec![ContentBlock::text(text)]),
-                serde_json::json!({"area": area_facts(&area), "matches": match_facts(&shot, &found)}),
+                serde_json::json!({
+                    "area": area_facts(&area),
+                    "matches": match_facts(&shot, &found.matches),
+                    "closest": match_facts(&shot, &found.closest)
+                }),
             ),
         ))
     }
 
     #[tool(
-        description = "Find text on screen and left-click its first match, then report which window has focus. Pass window_id or region to search only there; the window must be on screen. Coordinates are logical screen pixels."
+        description = "Find text on screen and left-click its first match, then report which window has focus. Pass window_id or region to search only there; the window must be on screen. Coordinates are logical screen pixels. It clicks the best match. Matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses (Don't Save finds Don’t Save, Launch options... finds Launch options…), and a target of 8 or more letters also matches text that OCR misread slightly. A whole label ranks before the same word inside a longer one. On a miss the result lists up to five closest texts with their boxes."
     )]
     fn click_text(
         &self,
@@ -2079,11 +2145,14 @@ impl UmbrielServer {
                     None,
                 ));
             }
-            let found = screen::find_text(&shot.native_png, &request.target).map_err(failed)?;
-            let best = found.first().ok_or_else(|| {
+            let found = screen::search_text(&shot.native_png, &request.target).map_err(failed)?;
+            let best = found.matches.first().ok_or_else(|| {
                 ErrorData::internal_error(
-                    format!("no match for {:?} in {}", request.target, area.describe()),
-                    None,
+                    miss_described(&request.target, &area, &shot, &found.closest),
+                    Some(serde_json::json!({
+                        "area": area_facts(&area),
+                        "closest": match_facts(&shot, &found.closest)
+                    })),
                 )
             })?;
             let (x, y) = shot.screen_point(best.center_x, best.center_y);
@@ -2102,7 +2171,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Wait until text appears on screen, for example after a click or a page load, instead of sleeping and re-capturing. Returns the matches with screen coordinates, or \"no match\" at the timeout (default 10 s, at most 30 s). Pass window_id or region to watch only there. Coordinates are logical screen pixels."
+        description = "Wait until text appears on screen, for example after a click or a page load, instead of sleeping and re-capturing. Returns the matches with screen coordinates, or \"no match\" at the timeout (default 10 s, at most 30 s). Pass window_id or region to watch only there. Coordinates are logical screen pixels. Matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses (Don't Save finds Don’t Save, Launch options... finds Launch options…), and a target of 8 or more letters also matches text that OCR misread slightly. A whole label ranks before the same word inside a longer one. On a miss the result lists up to five closest texts with their boxes."
     )]
     async fn wait_for_text(
         &self,
@@ -2148,17 +2217,20 @@ impl UmbrielServer {
                 });
                 (lines.join("\n"), facts)
             }
-            watching::TextWait::NotFound { attempts } => {
+            watching::TextWait::NotFound {
+                attempts,
+                last_look,
+                closest,
+            } => {
                 let why = why_the_wait_was_quiet(&area);
                 (
                     format!(
-                        "no match for {:?} in {} within {} ({attempts} looks). Why: {why}.",
-                        request.target,
-                        area.describe(),
+                        "{} within {} ({attempts} looks). Why: {why}.",
+                        miss_described(&request.target, &area, &last_look, &closest),
                         watching::seconds(timeout)
                     ),
                     serde_json::json!({"found": false, "area": area_facts(&area), "matches": [],
-                                       "why": why}),
+                                       "closest": match_facts(&last_look, &closest), "why": why}),
                 )
             }
         };

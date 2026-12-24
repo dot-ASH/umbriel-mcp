@@ -4265,3 +4265,83 @@ fn a_whole_screen_capture_on_a_scaled_monitor_covers_the_logical_screen() {
         "{clicked}"
     );
 }
+
+fn start_reading_the_ocr_fixture() -> (FakeUmbriel, McpProcess) {
+    let fake = FakeUmbriel::start(canned_replies());
+    let tools = fake_tools_directory(Some(&grim_that_captures_the_fixture()), None);
+    let server = start_with_tools(&fake, &tools, "/usr/bin");
+    (fake, server)
+}
+
+#[test]
+fn a_text_search_that_misses_names_the_closest_text_with_its_screen_box() {
+    let (_fake, mut server) = start_reading_the_ocr_fixture();
+
+    let response = server.call_tool("find_text_on_screen", json!({"target": "Export settings"}));
+
+    let text = text_content(&response);
+    assert!(
+        text.starts_with("no match for \"Export settings\""),
+        "{text}"
+    );
+    assert!(text.contains("closest: \"Settings\""), "{text}");
+    let closest = &response["result"]["structuredContent"]["closest"];
+    assert_eq!(closest[0]["text"], "Settings", "{response}");
+    for field in [
+        "x",
+        "y",
+        "left",
+        "top",
+        "width",
+        "height",
+        "similarity",
+        "confidence",
+    ] {
+        assert!(closest[0].get(field).is_some(), "{field}: {response}");
+    }
+    assert!(
+        closest.as_array().is_some_and(|all| all.len() <= 5),
+        "{response}"
+    );
+}
+
+#[test]
+fn a_text_search_that_hits_gives_each_match_its_screen_box() {
+    let (_fake, mut server) = start_reading_the_ocr_fixture();
+
+    let response = server.call_tool("find_text_on_screen", json!({"target": "open file"}));
+
+    let first = &response["result"]["structuredContent"]["matches"][0];
+    assert_eq!(first["text"], "Open File", "{response}");
+    assert!(
+        first["width"].as_i64().is_some_and(|width| width > 0),
+        "{response}"
+    );
+    assert_eq!(first["similarity"], 1.0, "{response}");
+}
+
+#[test]
+fn click_text_and_wait_for_text_name_the_closest_text_when_they_miss() {
+    let (_fake, mut server) = start_reading_the_ocr_fixture();
+
+    let click_response = server.call_tool("click_text", json!({"target": "Export settings"}));
+    let clicked = error_message(&click_response);
+    assert_eq!(
+        click_response["result"]["structuredContent"]["closest"][0]["text"], "Settings",
+        "{click_response}"
+    );
+    let waited = server.call_tool(
+        "wait_for_text",
+        json!({"target": "Export settings", "timeout_ms": 500}),
+    );
+
+    assert!(clicked.contains("closest: \"Settings\""), "{clicked}");
+    assert!(
+        text_content(&waited).contains("closest: \"Settings\""),
+        "{waited}"
+    );
+    assert_eq!(
+        waited["result"]["structuredContent"]["closest"][0]["text"], "Settings",
+        "{waited}"
+    );
+}

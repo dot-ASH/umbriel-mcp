@@ -481,8 +481,18 @@ position or a name and accept an optional `/output` suffix, which the `workspace
 Screenshots are downscaled to 1024px wide by default and returned as JPEG alongside a
 coordinate-mapping note and a capture handle, so a click can be given in image pixels.
 OCR is different: it always runs on the full-resolution capture, because recognising text in
-the downscaled preview finds nothing. `find_text_on_screen` and `click_text` therefore report
-absolute screen coordinates directly, and match multi-word phrases such as `Open File`.
+the downscaled preview finds nothing. Before reading, the capture's contrast is stretched, a dark
+theme is inverted to dark text on light, and captures up to about two 1080p monitors are
+upscaled 2x so small labels are read correctly. `find_text_on_screen` and `click_text` therefore
+report absolute screen coordinates directly, and match multi-word phrases such as `Open File`.
+
+Text matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses, so
+`Don't Save` finds `Don’t Save` and `Launch options...` finds `Launch options…` or a misread
+`Launch options..`. A target of 8 or more letters also matches text OCR misread slightly (80%
+alike or closer), which keeps long file names findable. A whole label ranks before the same word
+inside a longer one, so `click_text` with `Save` clicks the Save button, not `Don't Save`. When
+nothing matches, `find_text_on_screen`, `click_text` and `wait_for_text` list up to five
+closest texts with their screen boxes, how alike they are, and OCR's confidence.
 
 Windows, workspaces, outputs and layers are followed through Umbriel's event stream while the
 server runs, so listing them needs no round trip to the compositor. An Umbriel without the
