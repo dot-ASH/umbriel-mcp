@@ -17,10 +17,14 @@ pub fn socket_path() -> Result<String> {
     Ok(format!("{runtime_dir}/umbriel-{display}.sock"))
 }
 
-fn request(payload: Value) -> Result<Value> {
+pub fn connect() -> Result<UnixStream> {
     let path = socket_path()?;
-    let stream = UnixStream::connect(&path)
-        .with_context(|| format!("cannot reach umbriel at {path}; is the compositor running?"))?;
+    UnixStream::connect(&path)
+        .with_context(|| format!("cannot reach umbriel at {path}; is the compositor running?"))
+}
+
+fn request(payload: Value) -> Result<Value> {
+    let stream = connect()?;
     stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
     stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
 
@@ -48,6 +52,13 @@ fn request(payload: Value) -> Result<Value> {
 
 pub fn query(command: &str) -> Result<Value> {
     request(json!({ "cmd": command }))
+}
+
+pub fn listing(command: &str) -> Result<Value> {
+    match crate::live_state::cached_reply(command) {
+        Some(followed) => Ok(followed),
+        None => query(command),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

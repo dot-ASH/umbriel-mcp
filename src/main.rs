@@ -8,6 +8,7 @@ mod input;
 mod ipc;
 mod keyboard;
 mod listing;
+mod live_state;
 mod placement;
 mod profile;
 mod recording;
@@ -242,6 +243,55 @@ fn pointer_target(
     }
 }
 
+const DEFAULT_SCROLL_NOTCHES: i32 = 3;
+
+fn describe_scroll(
+    turn: input::WheelTurn,
+    target: Option<(i32, i32)>,
+    under: Result<placement::Under, String>,
+) -> String {
+    let unit = if turn.notches == 1 {
+        "notch"
+    } else {
+        "notches"
+    };
+    let turned = format!("scrolled {} {} {unit}", turn.direction.name(), turn.notches);
+    let Some((x, y)) = target else {
+        return format!(
+            "{turned} where the pointer is; Umbriel does not report where that is, so pass x and \
+             y to have the point and the window under it named"
+        );
+    };
+    match under {
+        Ok(placement::Under::Surface(surface)) => {
+            format!("{turned} at screen ({x}, {y}), over {surface}")
+        }
+        Ok(placement::Under::Several(surfaces)) => format!(
+            "{turned} at screen ({x}, {y}), over one of {}; Umbriel does not say which of them \
+             is on top",
+            surfaces.join(" or ")
+        ),
+        Ok(placement::Under::Nothing) => {
+            format!("{turned} at screen ({x}, {y}), over no window")
+        }
+        Err(reason) => {
+            format!("{turned} at screen ({x}, {y}); could not ask Umbriel what is there: {reason}")
+        }
+    }
+}
+
+fn surface_at(x: i32, y: i32) -> Result<placement::Under, String> {
+    let windows = ipc::windows().map_err(|error| format!("{error:#}"))?;
+    Ok(placement::surface_under(
+        i64::from(x),
+        i64::from(y),
+        &windows,
+        &ipc::listed("outputs"),
+        &ipc::listed("layers"),
+        seat::overview_is_open(),
+    ))
+}
+
 fn move_pointer_to(x: i32, y: i32) -> Result<(), ErrorData> {
     input::move_pointer(x, y).map_err(|error| {
         failed(error.context(format!("could not move the pointer to screen ({x}, {y})")))
@@ -402,9 +452,9 @@ struct ClickRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ScrollRequest {
-    /// up or down
+    /// up, down, left or right; down by default
     direction: Option<String>,
-    /// Number of wheel steps
+    /// Wheel notches to turn, 1 to 100; 3 by default
     amount: Option<i32>,
     /// Scroll at this x instead of where the pointer is: absolute, or relative to window_id
     x: Option<i32>,
@@ -1031,7 +1081,11 @@ impl UmbrielServer {
         &self,
         Parameters(filter): Parameters<WindowFilter>,
     ) -> Result<String, ErrorData> {
-        let all = ipc::windows().map_err(failed)?;
+        let all = ipc::listing("windows")
+            .map_err(failed)?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let kept: Vec<_> =
             all.into_iter()
                 .filter(|entry| {
@@ -1054,7 +1108,10 @@ impl UmbrielServer {
                 .collect();
         let keyboard_holder = seat::keyboard_holder_now();
         let keyboard_focus = keyboard_holder.window_id();
-        let outputs = ipc::listed("outputs");
+        let outputs = ipc::listing("outputs")
+            .ok()
+            .and_then(|outputs| outputs.as_array().cloned())
+            .unwrap_or_default();
         as_pretty_json(listing::shown(
             serde_json::Value::Array(kept),
             filter.detail.unwrap_or(false),
@@ -1066,7 +1123,7 @@ impl UmbrielServer {
         description = "List this desktop's workspaces (ws) with monitor, index, layout, window count and focus. Each monitor has its own numbered workspaces."
     )]
     fn list_workspaces(&self) -> Result<String, ErrorData> {
-        as_pretty_json(ipc::query("workspaces").map_err(failed)?)
+        as_pretty_json(ipc::listing("workspaces").map_err(failed)?)
     }
 
     #[tool(
@@ -1077,7 +1134,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<DetailRequest>,
     ) -> Result<String, ErrorData> {
         as_pretty_json(listing::shown(
-            ipc::query("outputs").map_err(failed)?,
+            ipc::listing("outputs").map_err(failed)?,
             request.detail.unwrap_or(false),
             listing::brief_output,
         ))
@@ -1109,7 +1166,7 @@ impl UmbrielServer {
 
     #[tool(description = "List layer-shell surfaces such as bars, panels and wallpapers.")]
     fn list_layers(&self) -> Result<String, ErrorData> {
-        as_pretty_json(ipc::query("layers").map_err(failed)?)
+        as_pretty_json(ipc::listing("layers").map_err(failed)?)
     }
 
     #[tool(
@@ -1347,18 +1404,32 @@ impl UmbrielServer {
         Ok(format!("clicked {button}{place}. {}", focus_report()))
     }
 
-    #[tool(description = "Scroll the mouse wheel at the current pointer position.")]
+    #[tool(
+        description = "Turn the mouse wheel up, down, left or right by whole notches, like a real wheel, at the current pointer position or at x, y. With x and y, reports the screen point and the window under it."
+    )]
     fn mouse_scroll(
         &self,
         Parameters(request): Parameters<ScrollRequest>,
     ) -> Result<String, ErrorData> {
-        let direction = request.direction.unwrap_or_else(|| "down".to_string());
-        let amount = request.amount.unwrap_or(3);
-        if let Some((x, y)) = pointer_target(request.window_id.as_deref(), request.x, request.y)? {
+        let direction: input::ScrollDirection = request
+            .direction
+            .as_deref()
+            .unwrap_or("down")
+            .parse()
+            .map_err(|error: anyhow::Error| ErrorData::invalid_params(error.to_string(), None))?;
+        let turn =
+            input::WheelTurn::new(direction, request.amount.unwrap_or(DEFAULT_SCROLL_NOTCHES))
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let target = pointer_target(request.window_id.as_deref(), request.x, request.y)?;
+        if let Some((x, y)) = target {
             move_pointer_to(x, y)?;
         }
-        input::scroll(&direction, amount).map_err(failed)?;
-        Ok(format!("scrolled {direction} by {amount}"))
+        input::scroll(turn).map_err(failed)?;
+        let under = match target {
+            Some((x, y)) => surface_at(x, y),
+            None => Ok(placement::Under::Nothing),
+        };
+        Ok(describe_scroll(turn, target, under))
     }
 
     #[tool(description = "Press at one point, drag to another, and release.")]
@@ -2098,6 +2169,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         }
         None => {}
     }
+    live_state::start();
     let service = UmbrielServer::new(cli.profile, cli.keep_backups)
         .serve(stdio())
         .await?;
@@ -2108,9 +2180,72 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::UmbrielServer;
+    use crate::placement::Under;
     use crate::profile::TOOL_ACCESS;
     use crate::register::SERVER_SUMMARY;
     use rmcp::ServerHandler;
+
+    fn three_down() -> crate::input::WheelTurn {
+        crate::input::WheelTurn::new(crate::input::ScrollDirection::Down, 3).unwrap()
+    }
+
+    #[test]
+    fn a_scroll_at_a_point_names_the_surface_under_it() {
+        let report = super::describe_scroll(
+            three_down(),
+            Some((10, 20)),
+            Ok(Under::Surface("window a (kitty, \"a\")".to_owned())),
+        );
+
+        assert_eq!(
+            report,
+            "scrolled down 3 notches at screen (10, 20), over window a (kitty, \"a\")"
+        );
+    }
+
+    #[test]
+    fn a_scroll_over_overlapping_windows_says_it_cannot_tell_which_is_on_top() {
+        let report = super::describe_scroll(
+            three_down(),
+            Some((10, 20)),
+            Ok(Under::Several(vec![
+                "window a".to_owned(),
+                "window b".to_owned(),
+            ])),
+        );
+
+        assert!(
+            report.contains("over one of window a or window b"),
+            "{report}"
+        );
+        assert!(report.contains("which of them is on top"), "{report}");
+    }
+
+    #[test]
+    fn a_scroll_whose_surroundings_could_not_be_read_says_so_instead_of_naming_nothing() {
+        let report = super::describe_scroll(
+            three_down(),
+            Some((10, 20)),
+            Err("cannot reach umbriel".to_owned()),
+        );
+
+        assert!(!report.contains("no window"), "{report}");
+        assert!(
+            report.contains("could not ask Umbriel what is there"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_scroll_where_the_pointer_is_explains_why_no_window_is_named() {
+        let report = super::describe_scroll(three_down(), None, Ok(Under::Nothing));
+
+        assert!(
+            report.starts_with("scrolled down 3 notches where the pointer is"),
+            "{report}"
+        );
+        assert!(report.contains("pass x and y"), "{report}");
+    }
 
     #[test]
     fn the_registration_summary_is_the_first_line_of_the_server_instructions() {

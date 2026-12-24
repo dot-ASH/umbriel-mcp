@@ -214,7 +214,15 @@ fn exclusive_keyboard_layers(layers: &[Value]) -> Vec<Value> {
 
 const OVERVIEW_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub fn overview_is_open() -> bool {
+    overview_open() == Some(true)
+}
+
 fn overview_open() -> Option<bool> {
+    crate::live_state::cached_overview_open().or_else(overview_open_asked_once)
+}
+
+fn overview_open_asked_once() -> Option<bool> {
     let path = crate::ipc::socket_path().ok()?;
     let stream = UnixStream::connect(path).ok()?;
     stream.set_read_timeout(Some(OVERVIEW_REPLY_TIMEOUT)).ok()?;

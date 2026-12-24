@@ -352,6 +352,9 @@ where it was meant to go:
   the part outside the tile cannot receive the pointer.
 - After typing, pressing, clicking or dragging, the result says which window has keyboard
   focus.
+- `mouse_scroll` turns the wheel by whole notches (1 to 100, default 3) up, down, left or
+  right, as a real mouse wheel does, so apps that only react to wheel notches (egui apps, for
+  example) scroll too. The result names the screen point and the window under it.
 
 **About Umbriel itself** — `umbriel_info` (version, keyboard layouts, submap, color and
 tearing state), `list_actions` (every action `run_action` and keybinds accept, filterable),
@@ -472,6 +475,11 @@ coordinate-mapping note, so screen coordinates can be recovered from image coord
 OCR is different: it always runs on the full-resolution capture, because recognising text in
 the downscaled preview finds nothing. `find_text_on_screen` and `click_text` therefore report
 absolute screen coordinates directly, and match multi-word phrases such as `Open File`.
+
+Windows, workspaces, outputs and layers are followed through Umbriel's event stream while the
+server runs, so listing them needs no round trip to the compositor. An Umbriel without the
+event stream, or a stream that keeps dropping, is asked directly on every call instead;
+`umbriel-mcp doctor` says which one is in use.
 
 ## License
 

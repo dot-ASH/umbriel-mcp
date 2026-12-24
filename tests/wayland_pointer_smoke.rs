@@ -39,6 +39,14 @@ struct ProbeState {
     surface_names: HashMap<ObjectId, String>,
     focused_output: Option<String>,
     last_global_position: Arc<Mutex<Option<(i32, i32)>>>,
+    wheel: Vec<WheelSeen>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum WheelSeen {
+    Source(wl_pointer::AxisSource),
+    Notches(wl_pointer::Axis, i32),
+    Distance(wl_pointer::Axis, f64),
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ProbeState {
@@ -122,6 +130,30 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ProbeState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let axis_of = |axis: wayland_client::WEnum<wl_pointer::Axis>| axis.into_result().ok();
+        match &event {
+            wl_pointer::Event::AxisSource { axis_source } => {
+                if let Ok(source) = axis_source.into_result() {
+                    state.wheel.push(WheelSeen::Source(source));
+                }
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
+                if let Some(axis) = axis_of(*axis) {
+                    state.wheel.push(WheelSeen::Notches(axis, *discrete));
+                }
+            }
+            wl_pointer::Event::AxisValue120 { axis, value120 } => {
+                if let Some(axis) = axis_of(*axis) {
+                    state.wheel.push(WheelSeen::Notches(axis, value120 / 120));
+                }
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if let Some(axis) = axis_of(*axis) {
+                    state.wheel.push(WheelSeen::Distance(axis, *value));
+                }
+            }
+            _ => {}
+        }
         let local = match event {
             wl_pointer::Event::Enter {
                 surface,
@@ -429,6 +461,78 @@ fn mcp_pointer_motion_is_exact_across_the_global_desktop_layout() {
     }
     let observed = wait_for_position(&connection, &mut queue, &mut state, to);
     assert_eq!(observed, to, "drag should end on the second output");
+}
+
+#[test]
+#[ignore = "requires a running Umbriel session"]
+fn mcp_scrolling_sends_wheel_notches_in_both_directions() {
+    let (_, _, _, _, placements) = output_placements();
+    let first = &placements[..1];
+    let (connection, mut queue, mut state) = create_pointer_probe(first);
+    let mut mcp = McpProcess::start_live();
+    let center = (
+        first[0].x + first[0].width as i32 / 2,
+        first[0].y + first[0].height as i32 / 2,
+    );
+    state.last_global_position.lock().unwrap().take();
+    move_pointer(&mut mcp, center.0, center.1);
+    wait_for_position(&connection, &mut queue, &mut state, center);
+    state.wheel.clear();
+
+    for (direction, amount) in [("down", 2), ("right", 1), ("up", 1)] {
+        let response = mcp.call_tool(
+            "mouse_scroll",
+            json!({"direction": direction, "amount": amount}),
+        );
+        assert!(response.get("result").is_some(), "{direction}: {response}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let wanted_notches = 3;
+    while state
+        .wheel
+        .iter()
+        .filter(|seen| matches!(seen, WheelSeen::Notches(..)))
+        .count()
+        < wanted_notches
+    {
+        assert!(
+            Instant::now() < deadline,
+            "wheel events seen: {:?}",
+            state.wheel
+        );
+        connection.flush().expect("flush");
+        queue.roundtrip(&mut state).expect("receive wheel events");
+    }
+
+    let notches: Vec<WheelSeen> = state
+        .wheel
+        .iter()
+        .filter(|seen| matches!(seen, WheelSeen::Notches(..)))
+        .cloned()
+        .collect();
+    assert_eq!(
+        notches,
+        [
+            WheelSeen::Notches(wl_pointer::Axis::VerticalScroll, 2),
+            WheelSeen::Notches(wl_pointer::Axis::HorizontalScroll, 1),
+            WheelSeen::Notches(wl_pointer::Axis::VerticalScroll, -1),
+        ]
+    );
+    assert!(
+        state
+            .wheel
+            .contains(&WheelSeen::Source(wl_pointer::AxisSource::Wheel)),
+        "{:?}",
+        state.wheel
+    );
+    assert!(
+        state.wheel.iter().any(|seen| matches!(
+            seen,
+            WheelSeen::Distance(wl_pointer::Axis::VerticalScroll, value) if *value > 0.0
+        )),
+        "{:?}",
+        state.wheel
+    );
 }
 
 fn wait_for_position(

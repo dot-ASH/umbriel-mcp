@@ -36,6 +36,14 @@ struct ListeningSocket {
 
 impl ListeningSocket {
     fn start() -> Self {
+        Self::answering_subscriptions_with("{\"ok\":[]}")
+    }
+
+    fn streaming_events() -> Self {
+        Self::answering_subscriptions_with("{\"event\":\"windows\",\"data\":[]}")
+    }
+
+    fn answering_subscriptions_with(subscription_reply: &'static str) -> Self {
         let path = scratch_directory("socket").join("umbriel.sock");
         let listener = UnixListener::bind(&path).expect("bind fake Umbriel socket");
         std::thread::spawn(move || {
@@ -44,7 +52,11 @@ impl ListeningSocket {
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     let mut writer = stream;
-                    let _ = writeln!(writer, "{{\"ok\":[]}}");
+                    if line.contains("\"subscribe\"") {
+                        let _ = writeln!(writer, "{subscription_reply}");
+                    } else {
+                        let _ = writeln!(writer, "{{\"ok\":[]}}");
+                    }
                 }
             }
         });
@@ -83,13 +95,14 @@ fn an_unreachable_compositor_and_no_helpers_fail_every_check_individually() {
         "[fail] OCR (tesseract)",
         "[fail] OCR English data",
         "[fail] Screen recording (wf-recorder)",
+        "[fail] Compositor events",
     ] {
         assert!(
             report.contains(failing),
             "missing {failing:?} in:\n{report}"
         );
     }
-    assert!(report.contains("7 of 7 checks failed"), "{report}");
+    assert!(report.contains("8 of 8 checks failed"), "{report}");
 }
 
 #[test]
@@ -108,6 +121,7 @@ fn present_helpers_and_a_reachable_socket_pass_their_own_checks() {
         "[ok]   Screen capture (grim)",
         "[ok]   OCR (tesseract)",
         "[ok]   OCR English data",
+        "[ok]   Compositor events: not available",
     ] {
         assert!(report.contains(ready), "missing {ready:?} in:\n{report}");
     }
@@ -115,7 +129,7 @@ fn present_helpers_and_a_reachable_socket_pass_their_own_checks() {
         !output.status.success(),
         "protocol checks cannot pass without a Wayland session:\n{report}"
     );
-    assert!(report.contains("2 of 7 checks failed"), "{report}");
+    assert!(report.contains("2 of 8 checks failed"), "{report}");
 }
 
 #[test]
@@ -131,7 +145,7 @@ fn tesseract_without_english_data_is_reported_separately_from_the_program() {
 
     assert!(report.contains("[ok]   OCR (tesseract)"), "{report}");
     assert!(report.contains("[fail] OCR English data"), "{report}");
-    assert!(report.contains("3 of 7 checks failed"), "{report}");
+    assert!(report.contains("3 of 8 checks failed"), "{report}");
 }
 
 #[test]
@@ -174,5 +188,19 @@ fn a_ready_live_session_exits_successfully() {
         .expect("run doctor");
 
     assert!(output.status.success(), "{}", report(&output));
-    assert!(report(&output).contains("All 7 checks passed"));
+    assert!(report(&output).contains("All 8 checks passed"));
+}
+
+#[test]
+fn an_umbriel_with_an_event_stream_reports_live_updates() {
+    let programs = scratch_directory("streaming");
+    let socket = ListeningSocket::streaming_events();
+
+    let output = run_doctor(&socket.path, &programs);
+    let report = report(&output);
+
+    assert!(
+        report.contains("[ok]   Compositor events: live updates from Umbriel's event stream"),
+        "{report}"
+    );
 }

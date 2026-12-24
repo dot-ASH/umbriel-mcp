@@ -266,18 +266,22 @@ impl WaylandPointer {
         self.flush("button")
     }
 
-    fn scroll(&self, direction: &str, amount: i32) -> Result<()> {
-        let distance = match direction {
-            "down" => amount,
-            "up" => -amount,
-            other => return Err(anyhow!("unknown direction {other}; expected up or down")),
-        };
-        self.pointer.axis(
-            self.time(),
-            wl_pointer::Axis::VerticalScroll,
-            f64::from(distance),
-        );
-        self.pointer.frame();
+    fn scroll(&self, turn: WheelTurn) -> Result<()> {
+        for request in turn.requests() {
+            match request {
+                WheelRequest::WheelSource => {
+                    self.pointer.axis_source(wl_pointer::AxisSource::Wheel)
+                }
+                WheelRequest::Notches {
+                    axis,
+                    distance,
+                    notches,
+                } => self
+                    .pointer
+                    .axis_discrete(self.time(), axis, distance, notches),
+                WheelRequest::Frame => self.pointer.frame(),
+            }
+        }
         self.flush("scroll")
     }
 }
@@ -332,8 +336,8 @@ pub fn click(button: &str, double: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn scroll(direction: &str, amount: i32) -> Result<()> {
-    locked_pointer()?.scroll(direction, amount)
+pub fn scroll(turn: WheelTurn) -> Result<()> {
+    locked_pointer()?.scroll(turn)
 }
 
 pub fn drag(from: (i32, i32), to: (i32, i32), button: &str) -> Result<()> {
@@ -382,10 +386,161 @@ pub fn clipboard_write(text: &str) -> Result<()> {
         .map_err(|error| anyhow!("could not write the clipboard: {error}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl ScrollDirection {
+    pub fn name(self) -> &'static str {
+        match self {
+            ScrollDirection::Up => "up",
+            ScrollDirection::Down => "down",
+            ScrollDirection::Left => "left",
+            ScrollDirection::Right => "right",
+        }
+    }
+}
+
+impl std::str::FromStr for ScrollDirection {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        match text.trim().to_lowercase().as_str() {
+            "up" => Ok(ScrollDirection::Up),
+            "down" => Ok(ScrollDirection::Down),
+            "left" => Ok(ScrollDirection::Left),
+            "right" => Ok(ScrollDirection::Right),
+            other => Err(anyhow!(
+                "unknown direction {other}; expected up, down, left or right"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WheelRequest {
+    WheelSource,
+    Notches {
+        axis: wl_pointer::Axis,
+        distance: f64,
+        notches: i32,
+    },
+    Frame,
+}
+
+const WHEEL_NOTCH_DISTANCE: f64 = 15.0;
+const MOST_NOTCHES: i32 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WheelTurn {
+    pub direction: ScrollDirection,
+    pub notches: i32,
+}
+
+impl WheelTurn {
+    pub fn new(direction: ScrollDirection, notches: i32) -> Result<Self> {
+        if !(1..=MOST_NOTCHES).contains(&notches) {
+            return Err(anyhow!(
+                "amount must be 1 to {MOST_NOTCHES} wheel notches, not {notches}"
+            ));
+        }
+        Ok(Self { direction, notches })
+    }
+
+    fn requests(self) -> Vec<WheelRequest> {
+        wheel_requests(self.direction, self.notches)
+    }
+}
+
+fn wheel_requests(direction: ScrollDirection, notches: i32) -> Vec<WheelRequest> {
+    let (axis, signed_notches) = match direction {
+        ScrollDirection::Down => (wl_pointer::Axis::VerticalScroll, notches),
+        ScrollDirection::Up => (wl_pointer::Axis::VerticalScroll, -notches),
+        ScrollDirection::Right => (wl_pointer::Axis::HorizontalScroll, notches),
+        ScrollDirection::Left => (wl_pointer::Axis::HorizontalScroll, -notches),
+    };
+    vec![
+        WheelRequest::WheelSource,
+        WheelRequest::Notches {
+            axis,
+            distance: WHEEL_NOTCH_DISTANCE * f64::from(signed_notches),
+            notches: signed_notches,
+        },
+        WheelRequest::Frame,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DesktopLayout;
+    use super::{DesktopLayout, ScrollDirection, WheelRequest, WheelTurn};
     use serde_json::json;
+    use wayland_client::protocol::wl_pointer::Axis;
+
+    fn turn(axis: Axis, notches: i32) -> Vec<WheelRequest> {
+        vec![
+            WheelRequest::WheelSource,
+            WheelRequest::Notches {
+                axis,
+                distance: 15.0 * f64::from(notches),
+                notches,
+            },
+            WheelRequest::Frame,
+        ]
+    }
+
+    #[test]
+    fn a_wheel_turn_is_a_wheel_source_then_notches_with_their_distance_then_a_frame() {
+        assert_eq!(
+            WheelTurn::new(ScrollDirection::Down, 3).unwrap().requests(),
+            turn(Axis::VerticalScroll, 3)
+        );
+        assert_eq!(
+            WheelTurn::new(ScrollDirection::Up, 2).unwrap().requests(),
+            turn(Axis::VerticalScroll, -2)
+        );
+        assert_eq!(
+            WheelTurn::new(ScrollDirection::Right, 1)
+                .unwrap()
+                .requests(),
+            turn(Axis::HorizontalScroll, 1)
+        );
+        assert_eq!(
+            WheelTurn::new(ScrollDirection::Left, 4).unwrap().requests(),
+            turn(Axis::HorizontalScroll, -4)
+        );
+    }
+
+    #[test]
+    fn a_wheel_turn_needs_between_one_and_a_hundred_notches() {
+        for refused in [0, -1, 101] {
+            let message = WheelTurn::new(ScrollDirection::Down, refused)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("1 to 100"), "{message}");
+        }
+        assert!(WheelTurn::new(ScrollDirection::Down, 100).is_ok());
+    }
+
+    #[test]
+    fn directions_are_read_from_their_names() {
+        for (name, direction) in [
+            ("up", ScrollDirection::Up),
+            ("Down", ScrollDirection::Down),
+            (" left ", ScrollDirection::Left),
+            ("right", ScrollDirection::Right),
+        ] {
+            assert_eq!(name.parse::<ScrollDirection>().unwrap(), direction);
+        }
+        let message = "sideways"
+            .parse::<ScrollDirection>()
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("up, down, left or right"), "{message}");
+    }
 
     #[test]
     fn absolute_pointer_extent_spans_all_enabled_outputs() {

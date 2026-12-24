@@ -101,6 +101,7 @@ pub struct FakeUmbriel {
     pub path: PathBuf,
     requests: Arc<Mutex<Vec<Value>>>,
     state: Arc<Mutex<FakeState>>,
+    subscribers: Arc<Mutex<Vec<UnixStream>>>,
     running: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -132,14 +133,17 @@ impl FakeUmbriel {
             .expect("set fake compositor socket nonblocking");
 
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let subscribers = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicBool::new(true));
         let worker_requests = Arc::clone(&requests);
+        let worker_subscribers = Arc::clone(&subscribers);
         let worker_running = Arc::clone(&running);
         let state = Arc::new(Mutex::new(FakeState {
             replies,
             focus,
             pending_focus: None,
             protocol: Protocol::NameColonArgument,
+            event_stream: EventStream::Absent,
         }));
         let worker_state = Arc::clone(&state);
         let worker = thread::spawn(move || {
@@ -149,6 +153,7 @@ impl FakeUmbriel {
                         stream,
                         &mut worker_state.lock().expect("fake state lock"),
                         &worker_requests,
+                        &worker_subscribers,
                     ),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -162,8 +167,51 @@ impl FakeUmbriel {
             path,
             requests,
             state,
+            subscribers,
             running,
             worker: Some(worker),
+        }
+    }
+
+    pub fn set_event_stream(&self, event_stream: EventStream) {
+        self.state.lock().expect("fake state lock").event_stream = event_stream;
+    }
+
+    pub fn publish(&self, family: &str, data: Value) {
+        let line = json!({"event": family, "data": data});
+        self.subscribers
+            .lock()
+            .expect("fake subscribers lock")
+            .retain_mut(|subscriber| writeln!(subscriber, "{line}").is_ok());
+    }
+
+    pub fn drop_subscribers(&self) {
+        for subscriber in self
+            .subscribers
+            .lock()
+            .expect("fake subscribers lock")
+            .drain(..)
+        {
+            let _ = subscriber.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    pub fn subscribe_requests(&self) -> usize {
+        self.requests()
+            .iter()
+            .filter(|request| request["cmd"] == "subscribe")
+            .count()
+    }
+
+    pub fn wait_for_subscribe_requests(&self, wanted: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.subscribe_requests() < wanted {
+            assert!(
+                Instant::now() < deadline,
+                "expected {wanted} subscribe requests, saw {}",
+                self.subscribe_requests()
+            );
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -209,6 +257,13 @@ pub enum Protocol {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EventStream {
+    Absent,
+    Refused,
+    Streaming,
+}
+
 #[derive(Clone, Copy)]
 pub enum Focus {
     Immediate,
@@ -221,6 +276,7 @@ struct FakeState {
     focus: Focus,
     pending_focus: Option<(String, Instant)>,
     protocol: Protocol,
+    event_stream: EventStream,
 }
 
 impl FakeState {
@@ -261,10 +317,25 @@ impl FakeState {
     }
 }
 
+fn initial_event(state: &FakeState, family: &str) -> Value {
+    let data = if family == "overview" {
+        json!({"open": false})
+    } else {
+        state
+            .replies
+            .get(family)
+            .and_then(|reply| reply.get("ok"))
+            .cloned()
+            .unwrap_or_else(|| json!([]))
+    };
+    json!({"event": family, "data": data})
+}
+
 fn handle_fake_request(
     stream: UnixStream,
     state: &mut FakeState,
     requests: &Arc<Mutex<Vec<Value>>>,
+    subscribers: &Arc<Mutex<Vec<UnixStream>>>,
 ) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -275,19 +346,53 @@ fn handle_fake_request(
     let Ok(request) = serde_json::from_str::<Value>(&line) else {
         return;
     };
-    requests
-        .lock()
-        .expect("fake request lock")
-        .push(request.clone());
-
     let command = request
         .get("cmd")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let record = || {
+        requests
+            .lock()
+            .expect("fake request lock")
+            .push(request.clone())
+    };
+    let subscribes_to_a_stream =
+        command == "subscribe" && state.event_stream == EventStream::Streaming;
+    if !subscribes_to_a_stream {
+        record();
+    }
     let action = request
         .get("arg")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if command == "subscribe" {
+        match state.event_stream {
+            EventStream::Absent => {}
+            EventStream::Refused => {
+                let mut stream = stream.into_inner();
+                let _ = writeln!(stream, "{}", json!({"err": "unknown command: subscribe"}));
+                return;
+            }
+            EventStream::Streaming => {
+                let mut stream = stream.into_inner();
+                let families: Vec<String> = request["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|family| family.as_str().map(str::to_owned))
+                    .collect();
+                for family in &families {
+                    let _ = writeln!(stream, "{}", initial_event(state, family));
+                }
+                subscribers
+                    .lock()
+                    .expect("fake subscribers lock")
+                    .push(stream);
+                record();
+                return;
+            }
+        }
+    }
     if let Some(refusal) = state.refusal(command, &request) {
         let mut stream = stream.into_inner();
         let _ = writeln!(stream, "{refusal}");

@@ -10,6 +10,7 @@ const GRIM_CHECK: &str = "Screen capture (grim)";
 const RECORDER_CHECK: &str = "Screen recording (wf-recorder)";
 const TESSERACT_CHECK: &str = "OCR (tesseract)";
 const ENGLISH_DATA_CHECK: &str = "OCR English data";
+const EVENTS_CHECK: &str = "Compositor events";
 
 const TESSERACT_LIST_HEADER_PREFIX: &str = "List of available languages";
 const ENGLISH_LANGUAGE_CODE: &str = "eng";
@@ -31,6 +32,7 @@ pub struct ProtocolGlobals {
 #[derive(Clone, Debug)]
 pub struct Facts {
     pub compositor_socket: Result<String, String>,
+    pub event_stream: Option<Result<(), String>>,
     pub action_protocol: Option<ipc::Protocol>,
     pub grim_captures_any_window: bool,
     pub umbriel_captures_windows: bool,
@@ -311,6 +313,23 @@ fn english_data_check(facts: &Facts) -> Check {
     }
 }
 
+fn events_check(facts: &Facts) -> Check {
+    match &facts.event_stream {
+        Some(Ok(())) => Check::ready(EVENTS_CHECK, "live updates from Umbriel's event stream"),
+        Some(Err(reason)) => Check::ready(
+            EVENTS_CHECK,
+            format!(
+                "not available ({reason}); windows, workspaces, layers and outputs are read by asking Umbriel on every call instead"
+            ),
+        ),
+        None => Check::failing(
+            EVENTS_CHECK,
+            "cannot check because Umbriel is not reachable",
+            "Start Umbriel, or set UMBRIEL_SOCKET to the path of its control socket.",
+        ),
+    }
+}
+
 pub fn diagnose(facts: &Facts) -> Vec<Check> {
     vec![
         socket_check(facts),
@@ -342,6 +361,7 @@ pub fn diagnose(facts: &Facts) -> Vec<Check> {
             facts.distribution,
             Prerequisite::Recorder,
         ),
+        events_check(facts),
     ]
 }
 
@@ -426,6 +446,7 @@ fn gather_facts() -> Facts {
             .is_ok()
             .then(|| ipc::detect_protocol().ok())
             .flatten(),
+        event_stream: compositor_socket.is_ok().then(crate::live_state::probe),
         grim_captures_any_window: grim_installed && crate::screen::grim_supports_toplevel_capture(),
         umbriel_captures_windows: crate::window_capture::available(),
         compositor_socket,
@@ -459,6 +480,7 @@ mod tests {
     fn healthy_facts() -> Facts {
         Facts {
             compositor_socket: Ok("/run/user/1000/umbriel-wayland-0.sock".to_owned()),
+            event_stream: Some(Ok(())),
             action_protocol: Some(crate::ipc::Protocol::TypedActions),
             grim_captures_any_window: true,
             umbriel_captures_windows: true,
@@ -701,7 +723,7 @@ mod tests {
         assert!(report.contains("[ok]"), "{report}");
         assert!(report.contains("[fail] Screen capture (grim)"), "{report}");
         assert!(report.contains("fix: sudo pacman -S grim"), "{report}");
-        assert!(report.contains("1 of 7 checks failed"), "{report}");
+        assert!(report.contains("1 of 8 checks failed"), "{report}");
     }
 
     #[test]
@@ -709,7 +731,23 @@ mod tests {
         let report = render(&diagnose(&healthy_facts()));
 
         assert!(!report.contains("[fail]"), "{report}");
-        assert!(report.contains("All 7 checks passed"), "{report}");
+        assert!(report.contains("All 8 checks passed"), "{report}");
+    }
+
+    #[test]
+    fn an_umbriel_without_an_event_stream_is_not_a_failure() {
+        let mut facts = healthy_facts();
+        facts.event_stream = Some(Err("Umbriel refused it: unknown command".to_owned()));
+
+        let report = render(&diagnose(&facts));
+
+        assert!(
+            report.contains(
+                "[ok]   Compositor events: not available (Umbriel refused it: unknown command)"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("All 8 checks passed"), "{report}");
     }
 
     #[test]
