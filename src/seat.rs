@@ -214,11 +214,93 @@ fn exclusive_keyboard_layers(layers: &[Value]) -> Vec<Value> {
 
 const OVERVIEW_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputBlock {
+    pub locked: bool,
+    pub notes: Vec<String>,
+}
+
+impl InputBlock {
+    pub fn refusal(&self, nothing_done: &str) -> Option<String> {
+        self.locked.then(|| {
+            format!(
+                "the session is locked, so the screen shows the lock screen and input would go \
+                 to it; {nothing_done}. Ask the user to unlock it."
+            )
+        })
+    }
+}
+
+pub fn input_block(lock: SessionLock, overview_open: Option<bool>, layers: &[Value]) -> InputBlock {
+    let mut notes = Vec::new();
+    if overview_open == Some(true) {
+        notes.push(
+            "the workspace overview is open, so the screen shows it rather than the windows, and \
+             clicks and keys go to it"
+                .to_owned(),
+        );
+    }
+    for layer in exclusive_keyboard_layers(layers) {
+        notes.push(format!(
+            "the layer surface \"{}\" on {} holds the keyboard exclusively, so keys go to it",
+            text_field(&layer, "namespace"),
+            text_field(&layer, "output")
+        ));
+    }
+    InputBlock {
+        locked: lock == SessionLock::Locked,
+        notes,
+    }
+}
+
+pub enum Watched<'a> {
+    Area,
+    Window {
+        id: &'a str,
+        entry: Option<&'a Value>,
+    },
+}
+
+pub fn why_nothing_changed(block: &InputBlock, watched: Watched, outputs: &[Value]) -> String {
+    if block.locked {
+        return "the session is locked, so the screen shows the lock screen".to_owned();
+    }
+    if let Watched::Window { id, entry } = watched {
+        let Some(window) = entry else {
+            return format!("window {id} has closed");
+        };
+        let name = crate::placement::describe_window(window);
+        if window.get("minimized").and_then(Value::as_bool) == Some(true) {
+            return format!("{name} is minimized, so it is not drawn");
+        }
+        if crate::placement::on_screen(window, outputs) == crate::placement::OnScreen::Hidden {
+            return format!(
+                "{name} is not shown (its workspace is hidden or it is a hidden tab), so it may \
+                 not redraw"
+            );
+        }
+    }
+    if !block.notes.is_empty() {
+        return block.notes.join("; ");
+    }
+    "nothing is in the way: the session is unlocked and nothing covers the screen, so the \
+     content itself did not change"
+        .to_owned()
+}
+
+pub fn input_block_now() -> InputBlock {
+    input_block(
+        session_lock(),
+        overview_open(),
+        &crate::ipc::listed("layers"),
+    )
+}
+
 pub fn overview_is_open() -> bool {
     overview_open() == Some(true)
 }
 
-fn overview_open() -> Option<bool> {
+pub fn overview_open() -> Option<bool> {
     crate::live_state::cached_overview_open().or_else(overview_open_asked_once)
 }
 
@@ -386,5 +468,120 @@ mod tests {
         let listed = exclusive_keyboard_layers(&layers);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["namespace"], "session-menu");
+    }
+
+    #[test]
+    fn a_locked_session_blocks_and_explains_where_input_would_go() {
+        let block = super::input_block(super::SessionLock::Locked, Some(false), &[]);
+
+        assert!(block.locked);
+        assert_eq!(
+            block.refusal("nothing was typed").as_deref(),
+            Some(
+                "the session is locked, so the screen shows the lock screen and input would go \
+                 to it; nothing was typed. Ask the user to unlock it."
+            )
+        );
+    }
+
+    #[test]
+    fn an_open_overview_and_an_exclusive_layer_are_noted_but_not_refused() {
+        let layers = [
+            serde_json::json!({"namespace": "launcher", "output": "DP-1", "layer": "overlay",
+                                         "keyboard_interactivity": "exclusive", "mapped": true}),
+        ];
+
+        let block = super::input_block(super::SessionLock::Unlocked, Some(true), &layers);
+
+        assert!(!block.locked);
+        assert_eq!(block.refusal("nothing was typed"), None);
+        assert_eq!(
+            block.notes,
+            [
+                "the workspace overview is open, so the screen shows it rather than the windows, and clicks and keys go to it",
+                "the layer surface \"launcher\" on DP-1 holds the keyboard exclusively, so keys go to it"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unlocked_desktop_with_nothing_in_the_way_is_clear() {
+        assert_eq!(
+            super::input_block(super::SessionLock::Unlocked, Some(false), &[]),
+            super::InputBlock::default()
+        );
+    }
+
+    #[test]
+    fn a_quiet_wait_blames_the_lock_first() {
+        let block = super::input_block(super::SessionLock::Locked, Some(false), &[]);
+        let window = json!({"id": "a", "app_id": "kitty", "title": "shell", "minimized": true});
+
+        assert_eq!(
+            super::why_nothing_changed(
+                &block,
+                super::Watched::Window {
+                    id: "a",
+                    entry: Some(&window)
+                },
+                &[]
+            ),
+            "the session is locked, so the screen shows the lock screen"
+        );
+    }
+
+    #[test]
+    fn a_quiet_wait_on_a_window_says_if_it_is_minimized_hidden_or_gone() {
+        let clear = super::InputBlock::default();
+        let minimized = json!({"id": "a", "app_id": "kitty", "title": "shell", "minimized": true});
+        let hidden = json!({"id": "a", "app_id": "kitty", "title": "shell", "visible": false});
+
+        assert_eq!(
+            super::why_nothing_changed(
+                &clear,
+                super::Watched::Window {
+                    id: "a",
+                    entry: Some(&minimized)
+                },
+                &[]
+            ),
+            "window a (kitty, \"shell\") is minimized, so it is not drawn"
+        );
+        assert_eq!(
+            super::why_nothing_changed(
+                &clear,
+                super::Watched::Window {
+                    id: "a",
+                    entry: Some(&hidden)
+                },
+                &[]
+            ),
+            "window a (kitty, \"shell\") is not shown (its workspace is hidden or it is a hidden tab), so it may not redraw"
+        );
+        assert_eq!(
+            super::why_nothing_changed(
+                &clear,
+                super::Watched::Window {
+                    id: "a",
+                    entry: None
+                },
+                &[]
+            ),
+            "window a has closed"
+        );
+    }
+
+    #[test]
+    fn a_quiet_wait_with_nothing_in_the_way_says_the_content_did_not_change() {
+        let overview = super::input_block(super::SessionLock::Unlocked, Some(true), &[]);
+
+        assert_eq!(
+            super::why_nothing_changed(&super::InputBlock::default(), super::Watched::Area, &[]),
+            "nothing is in the way: the session is unlocked and nothing covers the screen, so the content itself did not change"
+        );
+        assert!(
+            super::why_nothing_changed(&overview, super::Watched::Area, &[])
+                .starts_with("the workspace overview is open")
+        );
     }
 }

@@ -233,10 +233,40 @@ pub fn legacy_text_for(text: &str) -> Result<String> {
     Ok(format!("{name}:{argument}"))
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ActionWords {
+    pub name: String,
+    pub argument: Option<String>,
+    pub output: Option<String>,
+    pub window: Option<String>,
+}
+
+impl ActionWords {
+    pub fn read(words: &[String]) -> Option<ActionWords> {
+        let (name, rest) = words.split_first()?;
+        let mut read = ActionWords {
+            name: name.clone(),
+            ..ActionWords::default()
+        };
+        let mut rest = rest.iter();
+        while let Some(word) = rest.next() {
+            match word.as_str() {
+                "--output" => read.output = Some(rest.next()?.clone()),
+                "--window" => read.window = Some(rest.next()?.clone()),
+                flag if flag.starts_with('-') => return None,
+                _ if read.argument.is_some() => return None,
+                argument => read.argument = Some(argument.to_owned()),
+            }
+        }
+        Some(read)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositorAction, action_name, legacy_text_for, split_words, words_for_command_line,
+        ActionWords, CompositorAction, action_name, legacy_text_for, split_words,
+        words_for_command_line,
     };
     use serde_json::json;
 
@@ -368,5 +398,26 @@ mod tests {
             legacy_text_for("spawn kitty --hold").unwrap(),
             "spawn:kitty --hold"
         );
+    }
+
+    #[test]
+    fn an_actions_words_are_read_into_its_argument_output_and_window() {
+        let read = |text: &str| ActionWords::read(&words_for_command_line(text).unwrap());
+
+        assert_eq!(
+            read("workspace-switch:4/DP-1"),
+            Some(ActionWords {
+                name: "workspace-switch".to_owned(),
+                argument: Some("4".to_owned()),
+                output: Some("DP-1".to_owned()),
+                window: None,
+            })
+        );
+        assert_eq!(
+            read("window-close --window a").unwrap().window.as_deref(),
+            Some("a")
+        );
+        assert_eq!(read("workspace-switch 4 --wrap"), None);
+        assert_eq!(read("window-resize left 0.1"), None);
     }
 }

@@ -40,7 +40,10 @@ fn compositor_with(windows: Value, workspaces: Value) -> FakeUmbriel {
 
 fn listed(server: &mut McpProcess, tool: &str) -> Value {
     let response = server.call_tool(tool, json!({}));
-    assert!(response.get("error").is_none(), "{tool} failed: {response}");
+    assert!(
+        !support::is_tool_error(&response),
+        "{tool} failed: {response}"
+    );
     serde_json::from_str(&text_content(&response)).expect("listing JSON")
 }
 

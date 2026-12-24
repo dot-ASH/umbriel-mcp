@@ -136,10 +136,7 @@ fn read_reports_a_clear_error_when_the_clipboard_holds_no_text() {
 
     let mut mcp = McpProcess::start_live();
     let response = read_clipboard(&mut mcp);
-    let message = response["error"]["message"]
-        .as_str()
-        .expect("reading a clipboard without text should be an error")
-        .to_lowercase();
+    let message = support::error_message(&response).to_lowercase();
     assert!(
         message.contains("no text") || message.contains("not text"),
         "error should say the clipboard holds no text, got: {message}"

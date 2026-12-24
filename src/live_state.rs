@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PROBE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -107,6 +107,7 @@ impl Known {
 #[derive(Default)]
 struct LiveState {
     known: Mutex<Known>,
+    changed: Condvar,
 }
 
 impl LiveState {
@@ -118,6 +119,16 @@ impl LiveState {
 
     fn apply(&self, family: Family, data: Value) {
         self.known().families.insert(family, data);
+        self.changed.notify_all();
+    }
+
+    fn is_live(&self) -> bool {
+        self.known().is_complete()
+    }
+
+    fn wait_for_change(&self, longest: Duration) {
+        let known = self.known();
+        let _ = self.changed.wait_timeout(known, longest);
     }
 
     fn forget(&self) {
@@ -257,6 +268,13 @@ pub fn cached_overview_open() -> Option<bool> {
         .current(Family::Overview)?
         .get("open")?
         .as_bool()
+}
+
+pub fn pause_until_changed(longest: Duration) {
+    match LIVE.get().filter(|state| state.is_live()) {
+        Some(state) => state.wait_for_change(longest),
+        None => std::thread::sleep(longest),
+    }
 }
 
 pub fn probe() -> Result<(), String> {

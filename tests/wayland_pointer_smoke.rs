@@ -731,11 +731,9 @@ fn mcp_virtual_keyboard_rejects_uncomposable_input_before_typing_anything() {
     let mut mcp = McpProcess::start_live();
     let bad_text = mcp.call_tool("type_text", json!({"text":"fine\u{7}bell"}));
     assert!(
-        bad_text["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("control character")),
+        support::error_message(&bad_text).contains("control character"),
         "{bad_text}"
     );
     let bad_chord = mcp.call_tool("key_press", json!({"keys":"ctrl+nonsense"}));
-    assert!(bad_chord.get("error").is_some(), "{bad_chord}");
+    assert!(support::is_tool_error(&bad_chord), "{bad_chord}");
 }

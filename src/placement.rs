@@ -221,7 +221,7 @@ fn layer_under(x: i64, y: i64, layers: &[Value], level: &str) -> Option<String> 
         .map(|drawn| drawn.description)
 }
 
-fn describe_window(window: &Value) -> String {
+pub fn describe_window(window: &Value) -> String {
     let text = |key: &str| window.get(key).and_then(Value::as_str).unwrap_or("?");
     format!(
         "window {} ({}, {:?})",

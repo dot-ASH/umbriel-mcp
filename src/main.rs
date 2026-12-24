@@ -1,6 +1,7 @@
 mod actions;
 mod approval;
 mod capture_target;
+mod checks;
 mod compositor;
 mod config_edit;
 mod doctor;
@@ -23,6 +24,7 @@ mod update;
 mod watching;
 mod wayland_display;
 mod window_capture;
+mod workspaces;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use capture_target::{CaptureTarget, Purpose};
@@ -338,17 +340,184 @@ fn start_program(launch: &approval::Launch) -> Result<(), ErrorData> {
     }
 }
 
-fn acted(action: actions::CompositorAction) -> Result<String, ErrorData> {
-    ipc::perform(&action).map_err(failed)?;
-    Ok(format!("ok: {}", action.summary()))
+fn acted_and_checked(
+    action: actions::CompositorAction,
+    expectation: checks::Expectation,
+) -> Result<String, ErrorData> {
+    if let Some(nothing_to_do) = expectation.already(&checks::Seen::asked()) {
+        return Ok(nothing_to_do);
+    }
+    sent_and_checked(expectation, || ipc::perform(&action).map_err(failed))
 }
 
-fn workspace_matches(window_workspace: &str, wanted: &str) -> bool {
-    let wanted = wanted.trim();
-    window_workspace == wanted
-        || window_workspace
-            .rsplit_once(':')
-            .is_some_and(|(_, number_or_name)| number_or_name == wanted)
+fn sent_and_checked(
+    expectation: checks::Expectation,
+    send: impl FnOnce() -> Result<(), ErrorData>,
+) -> Result<String, ErrorData> {
+    send()?;
+    let (_, seen) = checks::wait_until(expectation.wait(), |seen| {
+        expectation.met(seen) || expectation.answered_instead(seen).is_some()
+    });
+    if expectation.met(&seen) {
+        Ok(expectation.success(&seen))
+    } else if let Some(answer) = expectation.answered_instead(&seen) {
+        Ok(answer)
+    } else {
+        Err(ErrorData::internal_error(
+            expectation.no_effect(&seen),
+            None,
+        ))
+    }
+}
+
+fn closed_and_checked(
+    action_name: &str,
+    window_id: Option<&str>,
+    nothing_done: &str,
+) -> Result<String, ErrorData> {
+    acted_and_checked(
+        actions::CompositorAction::on_window(action_name, window_id),
+        checks::Expectation::WindowGone {
+            window_id: chosen_or_focused_window(window_id, nothing_done)?,
+            windows_before: checks::Seen::asked().window_ids(),
+        },
+    )
+}
+
+fn chosen_or_focused_window(
+    window_id: Option<&str>,
+    nothing_done: &str,
+) -> Result<String, ErrorData> {
+    if let Some(id) = window_id {
+        return Ok(id.to_owned());
+    }
+    let focused = ipc::focused_window().map_err(failed)?;
+    focused
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ErrorData::invalid_params(format!("no window has focus, so {nothing_done}"), None)
+        })
+}
+
+fn raw_expectation(action: &str) -> Option<checks::Expectation> {
+    let words = actions::ActionWords::read(&actions::words_for_command_line(action).ok()?)?;
+    let workspace = || {
+        let known = workspaces_now(ipc::query).ok()?;
+        workspaces::the_one(words.argument.as_deref()?, words.output.as_deref(), &known)
+            .ok()
+            .cloned()
+    };
+    let window_id = || {
+        let chosen = words.window.as_deref().or(words.argument.as_deref());
+        chosen_or_focused_window(chosen, "nothing was checked").ok()
+    };
+    let flipped = |flag: &'static str| {
+        let window_id = window_id()?;
+        let was = checks::Seen::asked()
+            .flag(&window_id, flag)
+            .unwrap_or(false);
+        Some(checks::Expectation::WindowFlagFlipped {
+            window_id,
+            flag,
+            was,
+        })
+    };
+    match words.name.as_str() {
+        "workspace-switch" => Some(checks::Expectation::WorkspaceShown {
+            workspace: workspace()?,
+        }),
+        "window-move-to-workspace" => Some(checks::Expectation::WindowOnWorkspace {
+            workspace: workspace()?,
+            window_id: chosen_or_focused_window(words.window.as_deref(), "nothing was checked")
+                .ok()?,
+        }),
+        "window-toggle-floating" => flipped("floating"),
+        "window-toggle-fullscreen" => flipped("fullscreen"),
+        "workspace-set-layout" => Some(checks::Expectation::LayoutIs {
+            workspace: checks::Seen::asked().focused_workspace()?.clone(),
+            layout: words.argument.as_deref()?.trim().to_lowercase(),
+        }),
+        "overview-toggle" => Some(checks::Expectation::OverviewOpen(
+            !checks::Seen::asked().overview_open?,
+        )),
+        "window-close" | "window-kill" => Some(checks::Expectation::WindowGone {
+            window_id: window_id()?,
+            windows_before: checks::Seen::asked().window_ids(),
+        }),
+        _ => None,
+    }
+}
+
+fn what_changed(before: &checks::Seen, after: &checks::Seen) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    if before.windows != after.windows {
+        changed.push("windows");
+    }
+    if before.workspaces != after.workspaces {
+        changed.push("workspaces");
+    }
+    if before.overview_open != after.overview_open {
+        changed.push("the overview");
+    }
+    changed
+}
+
+fn acted_unchecked(action: actions::CompositorAction) -> Result<String, ErrorData> {
+    ipc::perform(&action).map_err(failed)?;
+    Ok(format!(
+        "sent {}: its effect was not checked because Umbriel did not report the state it would \
+         change",
+        action.summary()
+    ))
+}
+
+fn workspaces_now(
+    source: impl Fn(&str) -> anyhow::Result<serde_json::Value>,
+) -> Result<Vec<workspaces::Workspace>, ErrorData> {
+    let listing = source("workspaces").map_err(failed)?;
+    Ok(listing
+        .as_array()
+        .map(|entries| workspaces::from_listing(entries))
+        .unwrap_or_default())
+}
+
+fn with_positions(
+    mut listing: serde_json::Value,
+    known: &[workspaces::Workspace],
+    workspace_id_field: &str,
+    position_field: &str,
+) -> serde_json::Value {
+    for entry in listing.as_array_mut().into_iter().flatten() {
+        let position = entry
+            .get(workspace_id_field)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| known.iter().find(|workspace| workspace.id == id))
+            .map(workspaces::Workspace::position);
+        if let (Some(position), Some(fields)) = (position, entry.as_object_mut()) {
+            fields.insert(position_field.to_owned(), serde_json::json!(position));
+        }
+    }
+    listing
+}
+
+fn resolved_workspace(target: &WorkspaceTarget) -> Result<workspaces::Workspace, ErrorData> {
+    let known = workspaces_now(ipc::query)?;
+    workspaces::the_one(&target.workspace, target.output.as_deref(), &known)
+        .cloned()
+        .map_err(|reason| ErrorData::invalid_params(reason, None))
+}
+
+fn on_resolved_workspace(
+    name: &str,
+    workspace: &workspaces::Workspace,
+) -> actions::CompositorAction {
+    actions::CompositorAction::on_workspace(
+        name,
+        &workspace.index.to_string(),
+        Some(&workspace.output),
+    )
 }
 
 fn refused(reason: String) -> ErrorData {
@@ -360,8 +529,8 @@ struct WindowFilter {
     /// Also include every field Umbriel reports (effects, tabs, scratchpad and so on); omit for
     /// the brief form
     detail: Option<bool>,
-    /// Workspace (ws) to list: a number or name such as "4" for "ws 4" (that workspace on every monitor),
-    /// or a full id such as "HDMI-A-1:4"
+    /// Workspace (ws) to list: a position such as "4" for "ws 4" (that workspace on every monitor),
+    /// a name, a monitor and position such as "HDMI-A-1:4", or the id from list_workspaces
     workspace: Option<String>,
     /// Only list windows on this output, such as "DP-1"
     output: Option<String>,
@@ -379,7 +548,8 @@ struct DetailRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WorkspaceTarget {
-    /// Workspace (ws) position (1-64) or exact name; "ws 2" means "2"
+    /// Workspace (ws): a position such as "2" (on the focused monitor unless output is given), a
+    /// name, a monitor and position such as "DP-1:2", or the id from list_workspaces
     workspace: String,
     /// Restrict the selection to this output, such as "HDMI-A-1"
     output: Option<String>,
@@ -589,6 +759,73 @@ fn match_facts(shot: &screen::Capture, matches: &[screen::TextMatch]) -> serde_j
             })
             .collect(),
     )
+}
+
+fn input_block_unless_locked(nothing_done: &str) -> Result<seat::InputBlock, ErrorData> {
+    let block = seat::input_block_now();
+    match block.refusal(nothing_done) {
+        Some(message) => Err(ErrorData::invalid_request(message, None)),
+        None => Ok(block),
+    }
+}
+
+fn guarded_input(
+    nothing_done: &str,
+    send_input: impl FnOnce() -> Result<String, ErrorData>,
+) -> Result<String, ErrorData> {
+    let block = input_block_unless_locked(nothing_done)?;
+    noted(&block, send_input())
+}
+
+fn in_the_way(block: &seat::InputBlock) -> Option<String> {
+    (!block.notes.is_empty()).then(|| format!("In the way: {}.", block.notes.join("; ")))
+}
+
+fn noted(
+    block: &seat::InputBlock,
+    outcome: Result<String, ErrorData>,
+) -> Result<String, ErrorData> {
+    let Some(note) = in_the_way(block) else {
+        return outcome;
+    };
+    match outcome {
+        Ok(text) => Ok(format!("{text} {note}")),
+        Err(error) => Err(ErrorData {
+            message: format!("{} {note}", error.message).into(),
+            ..error
+        }),
+    }
+}
+
+fn noted_result(block: &seat::InputBlock, mut result: CallToolResult) -> CallToolResult {
+    let Some(note) = in_the_way(block) else {
+        return result;
+    };
+    result.content.push(ContentBlock::text(note));
+    if let Some(serde_json::Value::Object(facts)) = result.structured_content.as_mut() {
+        facts.insert("blocked_by".to_owned(), serde_json::json!(block.notes));
+    }
+    result
+}
+
+fn why_the_wait_was_quiet(area: &screen::Area) -> String {
+    let block = seat::input_block_now();
+    let windows = ipc::listed("windows");
+    let outputs = ipc::listed("outputs");
+    let watched = match area {
+        screen::Area::Window(id) => seat::Watched::Window {
+            id,
+            entry: windows
+                .iter()
+                .find(|window| window.get("id").and_then(serde_json::Value::as_str) == Some(id)),
+        },
+        _ => seat::Watched::Area,
+    };
+    seat::why_nothing_changed(&block, watched, &outputs)
+}
+
+fn marked_as_error(error: ErrorData) -> CallToolResponse {
+    CallToolResult::error(vec![ContentBlock::text(error.message)]).into()
 }
 
 fn with_facts(mut result: CallToolResult, facts: serde_json::Value) -> CallToolResult {
@@ -1075,7 +1312,7 @@ impl UmbrielServer {
 #[tool_router]
 impl UmbrielServer {
     #[tool(
-        description = "List the windows open on this desktop with id, app_id, title, geometry, monitor and workspace (ws); filter by workspace, output, app_id or pid. Use it to answer what is open or what is on workspace 4; pass workspace \"4\" for that workspace on every monitor. has_keyboard_focus is true for the one window that receives typing. on_screen is fully, partly, scrolled_out_of_view (on the shown workspace but scrolled away) or hidden (another workspace, minimized or a hidden tab). Umbriel's own visible means only that its workspace is shown, and its focused is each workspace's remembered focus, true on several windows at once; detail adds those and every other field Umbriel reports."
+        description = "List the windows open on this desktop with id, app_id, title, geometry, monitor and workspace (ws); filter by workspace, output, app_id or pid. Use it to answer what is open or what is on workspace 4; pass workspace \"4\" for that workspace on every monitor, a name, \"DP-1:4\" for one monitor's fourth workspace, or the id from list_workspaces. workspace is Umbriel's workspace id, which is not always the position; workspace_position gives the monitor and position. has_keyboard_focus is true for the one window that receives typing. on_screen is fully, partly, scrolled_out_of_view (on the shown workspace but scrolled away) or hidden (another workspace, minimized or a hidden tab). Umbriel's own visible means only that its workspace is shown, and its focused is each workspace's remembered focus, true on several windows at once; detail adds those and every other field Umbriel reports."
     )]
     fn list_windows(
         &self,
@@ -1086,14 +1323,24 @@ impl UmbrielServer {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let known = workspaces_now(ipc::listing)?;
+        let wanted_workspaces: Option<Vec<String>> = match &filter.workspace {
+            Some(wanted) => Some(
+                workspaces::matching(wanted, filter.output.as_deref(), &known)
+                    .map_err(|reason| ErrorData::invalid_params(reason, None))?
+                    .into_iter()
+                    .map(|workspace| workspace.id.clone())
+                    .collect(),
+            ),
+            None => None,
+        };
         let kept: Vec<_> =
             all.into_iter()
                 .filter(|entry| {
                     let field = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or("");
-                    filter
-                        .workspace
+                    wanted_workspaces
                         .as_ref()
-                        .is_none_or(|wanted| workspace_matches(field("workspace"), wanted))
+                        .is_none_or(|ids| ids.iter().any(|id| id == field("workspace")))
                         && filter
                             .output
                             .as_ref()
@@ -1112,18 +1359,25 @@ impl UmbrielServer {
             .ok()
             .and_then(|outputs| outputs.as_array().cloned())
             .unwrap_or_default();
-        as_pretty_json(listing::shown(
-            serde_json::Value::Array(kept),
-            filter.detail.unwrap_or(false),
-            |window| listing::brief_window(window, keyboard_focus, &outputs),
+        as_pretty_json(with_positions(
+            listing::shown(
+                serde_json::Value::Array(kept),
+                filter.detail.unwrap_or(false),
+                |window| listing::brief_window(window, keyboard_focus, &outputs),
+            ),
+            &known,
+            "workspace",
+            "workspace_position",
         ))
     }
 
     #[tool(
-        description = "List this desktop's workspaces (ws) with monitor, index, layout, window count and focus. Each monitor has its own numbered workspaces."
+        description = "List this desktop's workspaces (ws) with monitor, index, layout, window count and focus. Each monitor has its own numbered workspaces. id is Umbriel's workspace id, which does not always match the position; position gives the monitor and index, such as \"DP-1:2\"."
     )]
     fn list_workspaces(&self) -> Result<String, ErrorData> {
-        as_pretty_json(ipc::listing("workspaces").map_err(failed)?)
+        let listing = ipc::listing("workspaces").map_err(failed)?;
+        let known = workspaces_now(|_| Ok(listing.clone()))?;
+        as_pretty_json(with_positions(listing, &known, "id", "position"))
     }
 
     #[tool(
@@ -1170,17 +1424,19 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Switch to a workspace (ws) by position or name, optionally scoped to an output; \"ws 2\" means workspace \"2\"."
+        description = "Switch to a workspace (ws) by position, name, monitor and position (\"DP-1:2\") or id; a bare position means the focused monitor unless output is given, and a name on several monitors needs output. \"ws 2\" means workspace \"2\"."
     )]
     fn switch_workspace(
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_workspace(
-            "workspace-switch",
-            &target.workspace,
-            target.output.as_deref(),
-        ))
+        let workspace = resolved_workspace(&target)?;
+        acted_and_checked(
+            on_resolved_workspace("workspace-switch", &workspace),
+            checks::Expectation::WorkspaceShown {
+                workspace: workspace.clone(),
+            },
+        )
     }
 
     #[tool(
@@ -1223,10 +1479,11 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_window(
+        closed_and_checked(
             "window-close",
             target.window_id.as_deref(),
-        ))
+            "nothing was closed",
+        )
     }
 
     #[tool(
@@ -1236,24 +1493,29 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_window(
+        closed_and_checked(
             "window-kill",
             target.window_id.as_deref(),
-        ))
+            "nothing was killed",
+        )
     }
 
     #[tool(
-        description = "Move the focused window to a workspace (ws), optionally scoped to an output; \"ws 5\" means workspace \"5\"."
+        description = "Move the focused window to a workspace (ws) by position, name, monitor and position (\"DP-1:5\") or id; a bare position means the focused monitor unless output is given. \"ws 5\" means workspace \"5\"."
     )]
     fn move_window_to_workspace(
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_workspace(
-            "window-move-to-workspace",
-            &target.workspace,
-            target.output.as_deref(),
-        ))
+        let workspace = resolved_workspace(&target)?;
+        let window_id = chosen_or_focused_window(None, "nothing would move")?;
+        acted_and_checked(
+            on_resolved_workspace("window-move-to-workspace", &workspace),
+            checks::Expectation::WindowOnWorkspace {
+                window_id,
+                workspace: workspace.clone(),
+            },
+        )
     }
 
     #[tool(
@@ -1266,7 +1528,18 @@ impl UmbrielServer {
         if let Some(id) = &guard.window_id {
             require_keyboard_focus(id, "nothing was toggled")?;
         }
-        acted(actions::CompositorAction::plain("window-toggle-fullscreen"))
+        let window_id = chosen_or_focused_window(None, "nothing was toggled")?;
+        let was = checks::Seen::asked()
+            .flag(&window_id, "fullscreen")
+            .unwrap_or(false);
+        acted_and_checked(
+            actions::CompositorAction::plain("window-toggle-fullscreen"),
+            checks::Expectation::WindowFlagFlipped {
+                window_id,
+                flag: "fullscreen",
+                was,
+            },
+        )
     }
 
     #[tool(description = "Float or tile a window; acts on the focused window when no id is given.")]
@@ -1274,10 +1547,22 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_window(
-            "window-toggle-floating",
-            target.window_id.as_deref(),
-        ))
+        let window_id =
+            chosen_or_focused_window(target.window_id.as_deref(), "nothing was toggled")?;
+        let was = checks::Seen::asked()
+            .flag(&window_id, "floating")
+            .unwrap_or(false);
+        acted_and_checked(
+            actions::CompositorAction::on_window(
+                "window-toggle-floating",
+                target.window_id.as_deref(),
+            ),
+            checks::Expectation::WindowFlagFlipped {
+                window_id,
+                flag: "floating",
+                was,
+            },
+        )
     }
 
     #[tool(
@@ -1299,7 +1584,15 @@ impl UmbrielServer {
                 ));
             }
         };
-        acted(actions::CompositorAction::by_delta(verb, request.delta))
+        let window_id = chosen_or_focused_window(None, "nothing was resized")?;
+        let action = actions::CompositorAction::by_delta(verb, request.delta);
+        match checks::Seen::asked().size(&window_id) {
+            Some(was) => acted_and_checked(
+                action,
+                checks::Expectation::WindowResized { window_id, was },
+            ),
+            None => acted_unchecked(action),
+        }
     }
 
     #[tool(
@@ -1309,12 +1602,27 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<LayoutRequest>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::set_layout(&request.mode))
+        let action = actions::CompositorAction::set_layout(&request.mode);
+        let focused_workspace = checks::Seen::asked().focused_workspace().cloned();
+        match focused_workspace {
+            Some(workspace) => acted_and_checked(
+                action,
+                checks::Expectation::LayoutIs {
+                    workspace,
+                    layout: request.mode.trim().to_lowercase(),
+                },
+            ),
+            None => acted_unchecked(action),
+        }
     }
 
     #[tool(description = "Toggle the workspace overview.")]
     fn toggle_overview(&self) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::plain("overview-toggle"))
+        let action = actions::CompositorAction::plain("overview-toggle");
+        match checks::Seen::asked().overview_open {
+            Some(open) => acted_and_checked(action, checks::Expectation::OverviewOpen(!open)),
+            None => acted_unchecked(action),
+        }
     }
 
     #[tool(
@@ -1331,7 +1639,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) ask the user first, like launch_app."
+        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) ask the user first, like launch_app. Switching or moving to a workspace, toggling floating, fullscreen or the overview, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
     )]
     async fn run_action(
         &self,
@@ -1347,8 +1655,30 @@ impl UmbrielServer {
                 .launch_after_asking(&peer, approval::Launch::Action(request.action))
                 .await;
         }
+        if let Some(expectation) = raw_expectation(&request.action) {
+            return sent_and_checked(expectation, || {
+                ipc::perform_text(&request.action).map_err(failed)
+            });
+        }
+        let before = checks::Seen::asked();
         ipc::perform_text(&request.action).map_err(failed)?;
-        Ok(format!("ok: {}", request.action.trim()))
+        let (_, after) = checks::wait_until(checks::ACTION_WAIT, |seen| {
+            !what_changed(&before, seen).is_empty()
+        });
+        let changed = what_changed(&before, &after);
+        Ok(if changed.is_empty() {
+            format!(
+                "sent {}: nothing visible changed in windows, workspaces or the overview within \
+                 1 s; umbriel-mcp cannot check every action's effect, so look if it mattered",
+                request.action.trim()
+            )
+        } else {
+            format!(
+                "sent {}: {} changed",
+                request.action.trim(),
+                changed.join(" and ")
+            )
+        })
     }
 
     #[tool(
@@ -1377,12 +1707,14 @@ impl UmbrielServer {
         &self,
         Parameters(position): Parameters<PointerPosition>,
     ) -> Result<String, ErrorData> {
-        let (x, y) = match &position.window_id {
-            Some(id) => point_in_window(id, position.x, position.y)?,
-            None => (position.x, position.y),
-        };
-        move_pointer_to(x, y)?;
-        Ok(format!("pointer at {x},{y}"))
+        guarded_input("the pointer was not moved", || {
+            let (x, y) = match &position.window_id {
+                Some(id) => point_in_window(id, position.x, position.y)?,
+                None => (position.x, position.y),
+            };
+            move_pointer_to(x, y)?;
+            Ok(format!("pointer at {x},{y}"))
+        })
     }
 
     #[tool(
@@ -1392,16 +1724,18 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ClickRequest>,
     ) -> Result<String, ErrorData> {
-        let button = request.button.unwrap_or_else(|| "left".to_string());
-        let target = pointer_target(request.window_id.as_deref(), request.x, request.y)?;
-        if let Some((x, y)) = target {
-            move_pointer_to(x, y)?;
-        }
-        input::click(&button, request.double.unwrap_or(false)).map_err(failed)?;
-        let place = target
-            .map(|(x, y)| format!(" at screen ({x}, {y})"))
-            .unwrap_or_default();
-        Ok(format!("clicked {button}{place}. {}", focus_report()))
+        guarded_input("nothing was clicked", || {
+            let button = request.button.unwrap_or_else(|| "left".to_string());
+            let target = pointer_target(request.window_id.as_deref(), request.x, request.y)?;
+            if let Some((x, y)) = target {
+                move_pointer_to(x, y)?;
+            }
+            input::click(&button, request.double.unwrap_or(false)).map_err(failed)?;
+            let place = target
+                .map(|(x, y)| format!(" at screen ({x}, {y})"))
+                .unwrap_or_default();
+            Ok(format!("clicked {button}{place}. {}", focus_report()))
+        })
     }
 
     #[tool(
@@ -1411,25 +1745,29 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ScrollRequest>,
     ) -> Result<String, ErrorData> {
-        let direction: input::ScrollDirection = request
-            .direction
-            .as_deref()
-            .unwrap_or("down")
-            .parse()
-            .map_err(|error: anyhow::Error| ErrorData::invalid_params(error.to_string(), None))?;
-        let turn =
-            input::WheelTurn::new(direction, request.amount.unwrap_or(DEFAULT_SCROLL_NOTCHES))
-                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        let target = pointer_target(request.window_id.as_deref(), request.x, request.y)?;
-        if let Some((x, y)) = target {
-            move_pointer_to(x, y)?;
-        }
-        input::scroll(turn).map_err(failed)?;
-        let under = match target {
-            Some((x, y)) => surface_at(x, y),
-            None => Ok(placement::Under::Nothing),
-        };
-        Ok(describe_scroll(turn, target, under))
+        guarded_input("nothing was scrolled", || {
+            let direction: input::ScrollDirection = request
+                .direction
+                .as_deref()
+                .unwrap_or("down")
+                .parse()
+                .map_err(|error: anyhow::Error| {
+                    ErrorData::invalid_params(error.to_string(), None)
+                })?;
+            let turn =
+                input::WheelTurn::new(direction, request.amount.unwrap_or(DEFAULT_SCROLL_NOTCHES))
+                    .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            let target = pointer_target(request.window_id.as_deref(), request.x, request.y)?;
+            if let Some((x, y)) = target {
+                move_pointer_to(x, y)?;
+            }
+            input::scroll(turn).map_err(failed)?;
+            let under = match target {
+                Some((x, y)) => surface_at(x, y),
+                None => Ok(placement::Under::Nothing),
+            };
+            Ok(describe_scroll(turn, target, under))
+        })
     }
 
     #[tool(description = "Press at one point, drag to another, and release.")]
@@ -1437,57 +1775,63 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<DragRequest>,
     ) -> Result<String, ErrorData> {
-        let button = request.button.unwrap_or_else(|| "left".to_string());
-        let (from, to) = match &request.window_id {
-            Some(id) => (
-                point_in_window(id, request.from_x, request.from_y)?,
-                point_in_window(id, request.to_x, request.to_y)?,
-            ),
-            None => (
-                (request.from_x, request.from_y),
-                (request.to_x, request.to_y),
-            ),
-        };
-        input::drag(from, to, &button).map_err(|error| {
-            failed(error.context(format!(
-                "could not drag from screen ({}, {}) to ({}, {})",
-                from.0, from.1, to.0, to.1
-            )))
-        })?;
-        Ok(format!(
-            "dragged {button} from {},{} to {},{}. {}",
-            from.0,
-            from.1,
-            to.0,
-            to.1,
-            focus_report()
-        ))
+        guarded_input("nothing was dragged", || {
+            let button = request.button.unwrap_or_else(|| "left".to_string());
+            let (from, to) = match &request.window_id {
+                Some(id) => (
+                    point_in_window(id, request.from_x, request.from_y)?,
+                    point_in_window(id, request.to_x, request.to_y)?,
+                ),
+                None => (
+                    (request.from_x, request.from_y),
+                    (request.to_x, request.to_y),
+                ),
+            };
+            input::drag(from, to, &button).map_err(|error| {
+                failed(error.context(format!(
+                    "could not drag from screen ({}, {}) to ({}, {})",
+                    from.0, from.1, to.0, to.1
+                )))
+            })?;
+            Ok(format!(
+                "dragged {button} from {},{} to {},{}. {}",
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                focus_report()
+            ))
+        })
     }
 
     #[tool(
         description = "Type literal text into the focused surface. Pass window_id to type only if that window has keyboard focus, so text never lands in another window. Reports where it went."
     )]
     fn type_text(&self, Parameters(request): Parameters<TypeRequest>) -> Result<String, ErrorData> {
-        if let Some(id) = &request.window_id {
-            require_keyboard_focus(id, "nothing was typed")?;
-        }
-        input::type_text(&request.text, request.delay_ms.unwrap_or(0)).map_err(failed)?;
-        Ok(format!(
-            "typed {} characters. {}",
-            request.text.chars().count(),
-            focus_report()
-        ))
+        guarded_input("nothing was typed", || {
+            if let Some(id) = &request.window_id {
+                require_keyboard_focus(id, "nothing was typed")?;
+            }
+            input::type_text(&request.text, request.delay_ms.unwrap_or(0)).map_err(failed)?;
+            Ok(format!(
+                "typed {} characters. {}",
+                request.text.chars().count(),
+                focus_report()
+            ))
+        })
     }
 
     #[tool(
         description = "Press a key chord such as ctrl+c, alt+Tab or Return. Pass window_id to press only if that window has keyboard focus. Reports which window has focus afterwards."
     )]
     fn key_press(&self, Parameters(request): Parameters<KeyRequest>) -> Result<String, ErrorData> {
-        if let Some(id) = &request.window_id {
-            require_keyboard_focus(id, "nothing was pressed")?;
-        }
-        input::press_keys(&request.keys).map_err(failed)?;
-        Ok(format!("pressed {}. {}", request.keys, focus_report()))
+        guarded_input("nothing was pressed", || {
+            if let Some(id) = &request.window_id {
+                require_keyboard_focus(id, "nothing was pressed")?;
+            }
+            input::press_keys(&request.keys).map_err(failed)?;
+            Ok(format!("pressed {}. {}", request.keys, focus_report()))
+        })
     }
 
     #[tool(
@@ -1498,6 +1842,7 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let block = input_block_unless_locked("nothing was captured")?;
         let area = match self.area_to_capture(&peer, &request).await? {
             Ok(area) => area,
             Err(message) => return Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
@@ -1516,9 +1861,12 @@ impl UmbrielServer {
                 saved_note(saved_to.as_deref())
             )),
         ]);
-        Ok(with_facts(
-            result,
-            capture_facts(&area, &shot, &notes, saved_to.as_deref()),
+        Ok(noted_result(
+            &block,
+            with_facts(
+                result,
+                capture_facts(&area, &shot, &notes, saved_to.as_deref()),
+            ),
         ))
     }
 
@@ -1530,6 +1878,7 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let block = input_block_unless_locked("nothing was captured")?;
         let area = match self.area_to_capture(&peer, &request).await? {
             Ok(area) => area,
             Err(message) => return Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
@@ -1551,7 +1900,7 @@ impl UmbrielServer {
         ]);
         let mut facts = capture_facts(&area, &shot, &notes, saved_to.as_deref());
         facts["text"] = serde_json::json!(recognised);
-        Ok(with_facts(result, facts))
+        Ok(noted_result(&block, with_facts(result, facts)))
     }
 
     #[tool(
@@ -1561,6 +1910,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<TextSearchRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let block = input_block_unless_locked("nothing was searched")?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let (shot, _) = self
             .watcher
@@ -1572,9 +1922,12 @@ impl UmbrielServer {
         } else {
             matches_described(&shot, &found)
         };
-        Ok(with_facts(
-            CallToolResult::success(vec![ContentBlock::text(text)]),
-            serde_json::json!({"area": area_facts(&area), "matches": match_facts(&shot, &found)}),
+        Ok(noted_result(
+            &block,
+            with_facts(
+                CallToolResult::success(vec![ContentBlock::text(text)]),
+                serde_json::json!({"area": area_facts(&area), "matches": match_facts(&shot, &found)}),
+            ),
         ))
     }
 
@@ -1585,40 +1938,42 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<TextSearchRequest>,
     ) -> Result<String, ErrorData> {
-        let area = area_from(request.output, request.window_id, request.region)?;
-        let (shot, _) = self
-            .watcher
-            .capture(&area, screen::DEFAULT_MAX_WIDTH)
-            .map_err(failed)?;
-        if !shot.shown_on_screen {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "{} is not on screen, so a click would land on whatever covers it; switch to \
+        guarded_input("nothing was clicked", || {
+            let area = area_from(request.output, request.window_id, request.region)?;
+            let (shot, _) = self
+                .watcher
+                .capture(&area, screen::DEFAULT_MAX_WIDTH)
+                .map_err(failed)?;
+            if !shot.shown_on_screen {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "{} is not on screen, so a click would land on whatever covers it; switch to \
                      its workspace or call focus_window first",
-                    area.describe()
-                ),
-                None,
-            ));
-        }
-        let found = screen::find_text(&shot.native_png, &request.target).map_err(failed)?;
-        let best = found.first().ok_or_else(|| {
-            ErrorData::internal_error(
-                format!("no match for {:?} in {}", request.target, area.describe()),
-                None,
-            )
-        })?;
-        let (x, y) = shot.screen_point(best.center_x, best.center_y);
-        if let screen::Area::Window(id) = &area {
-            let placement = ipc::window_placement(id).map_err(failed)?;
-            refuse_unreachable_point(id, &placement, x, y)?;
-        }
-        move_pointer_to(x as i32, y as i32)?;
-        input::click("left", false).map_err(failed)?;
-        Ok(format!(
-            "clicked {:?} at ({x}, {y}). {}",
-            best.text,
-            focus_report()
-        ))
+                        area.describe()
+                    ),
+                    None,
+                ));
+            }
+            let found = screen::find_text(&shot.native_png, &request.target).map_err(failed)?;
+            let best = found.first().ok_or_else(|| {
+                ErrorData::internal_error(
+                    format!("no match for {:?} in {}", request.target, area.describe()),
+                    None,
+                )
+            })?;
+            let (x, y) = shot.screen_point(best.center_x, best.center_y);
+            if let screen::Area::Window(id) = &area {
+                let placement = ipc::window_placement(id).map_err(failed)?;
+                refuse_unreachable_point(id, &placement, x, y)?;
+            }
+            move_pointer_to(x as i32, y as i32)?;
+            input::click("left", false).map_err(failed)?;
+            Ok(format!(
+                "clicked {:?} at ({x}, {y}). {}",
+                best.text,
+                focus_report()
+            ))
+        })
     }
 
     #[tool(
@@ -1628,6 +1983,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<TextWaitRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let block = input_block_unless_locked("nothing was watched")?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let timeout = watching::bounded(
             request.timeout_ms,
@@ -1667,19 +2023,26 @@ impl UmbrielServer {
                 });
                 (lines.join("\n"), facts)
             }
-            watching::TextWait::NotFound { attempts } => (
-                format!(
-                    "no match for {:?} in {} within {} ({attempts} looks)",
-                    request.target,
-                    area.describe(),
-                    watching::seconds(timeout)
-                ),
-                serde_json::json!({"found": false, "area": area_facts(&area), "matches": []}),
-            ),
+            watching::TextWait::NotFound { attempts } => {
+                let why = why_the_wait_was_quiet(&area);
+                (
+                    format!(
+                        "no match for {:?} in {} within {} ({attempts} looks). Why: {why}.",
+                        request.target,
+                        area.describe(),
+                        watching::seconds(timeout)
+                    ),
+                    serde_json::json!({"found": false, "area": area_facts(&area), "matches": [],
+                                       "why": why}),
+                )
+            }
         };
-        Ok(with_facts(
-            CallToolResult::success(vec![ContentBlock::text(text)]),
-            facts,
+        Ok(noted_result(
+            &block,
+            with_facts(
+                CallToolResult::success(vec![ContentBlock::text(text)]),
+                facts,
+            ),
         ))
     }
 
@@ -1690,6 +2053,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ChangeWaitRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let block = input_block_unless_locked("nothing was watched")?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let timeout = watching::bounded(
             request.timeout_ms,
@@ -1756,29 +2120,40 @@ impl UmbrielServer {
                 } else {
                     "the first look (there was no earlier capture of it to compare with)"
                 };
+                let why = why_the_wait_was_quiet(&area);
                 let text = format!(
-                    "{} did not change within {}; it still matches {compared_with} from {}.",
+                    "{} did not change within {}; it still matches {compared_with} from {}. \
+                     Why: {why}.",
                     area.describe(),
                     watching::seconds(timeout),
                     screen::clock_time(since)
                 );
-                return Ok(with_facts(
-                    CallToolResult::success(vec![ContentBlock::text(text)]),
-                    serde_json::json!({"changed": false, "area": area_facts(&area)}),
+                return Ok(noted_result(
+                    &block,
+                    with_facts(
+                        CallToolResult::success(vec![ContentBlock::text(text)]),
+                        serde_json::json!({"changed": false, "area": area_facts(&area), "why": why}),
+                    ),
                 ));
             }
         };
         let mut facts = capture_facts(&area, &shot, &notes, None);
         facts["change"] = change;
-        Ok(with_facts(
-            CallToolResult::success(vec![
-                ContentBlock::image(
-                    BASE64_STANDARD.encode(shot.jpeg().map_err(failed)?),
-                    "image/jpeg",
-                ),
-                ContentBlock::text(format!("{summary}\n{}", capture_description(&shot, &notes))),
-            ]),
-            facts,
+        Ok(noted_result(
+            &block,
+            with_facts(
+                CallToolResult::success(vec![
+                    ContentBlock::image(
+                        BASE64_STANDARD.encode(shot.jpeg().map_err(failed)?),
+                        "image/jpeg",
+                    ),
+                    ContentBlock::text(format!(
+                        "{summary}\n{}",
+                        capture_description(&shot, &notes)
+                    )),
+                ]),
+                facts,
+            ),
         ))
     }
 
@@ -2088,15 +2463,24 @@ impl ServerHandler for UmbrielServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.profile.permit_tool(&request.name).map_err(refused)?;
         let tool = request.name.to_string();
+        if !Self::tool_router().has_route(&tool) {
+            return Err(ErrorData::invalid_params(
+                format!("tool not found: {tool}"),
+                None,
+            ));
+        }
+        if let Err(reason) = self.profile.permit_tool(&request.name) {
+            return Ok(marked_as_error(refused(reason)));
+        }
         let server = self.clone();
-        tokio::spawn(async move {
+        let outcome = tokio::spawn(async move {
             let tool_call = ToolCallContext::new(&server, request, context);
             Self::tool_router().call(tool_call).await
         })
         .await
-        .unwrap_or_else(|crash| Err(crashed_tool_error(&tool, crash)))
+        .unwrap_or_else(|crash| Err(crashed_tool_error(&tool, crash)));
+        Ok(outcome.unwrap_or_else(marked_as_error))
     }
 }
 

@@ -90,10 +90,22 @@ fn logind_without_a_session() -> &'static Path {
     DIRECTORY.get_or_init(|| logind_reporting("exit 1"))
 }
 
+pub fn is_tool_error(response: &Value) -> bool {
+    response["result"]["isError"] == true
+}
+
 pub fn error_message(response: &Value) -> String {
+    assert!(
+        is_tool_error(response),
+        "expected a tool result with isError, got {response}"
+    );
+    text_content(response)
+}
+
+pub fn protocol_error_message(response: &Value) -> String {
     response["error"]["message"]
         .as_str()
-        .unwrap_or_else(|| panic!("expected an error response, got {response}"))
+        .unwrap_or_else(|| panic!("expected a JSON-RPC error, got {response}"))
         .to_owned()
 }
 
@@ -144,6 +156,7 @@ impl FakeUmbriel {
             pending_focus: None,
             protocol: Protocol::NameColonArgument,
             event_stream: EventStream::Absent,
+            effects: HashMap::new(),
         }));
         let worker_state = Arc::clone(&state);
         let worker = thread::spawn(move || {
@@ -171,6 +184,16 @@ impl FakeUmbriel {
             running,
             worker: Some(worker),
         }
+    }
+
+    pub fn when_action(&self, action: &str, replies_after: Vec<(&str, Value)>) {
+        self.state.lock().expect("fake state lock").effects.insert(
+            action.to_owned(),
+            replies_after
+                .into_iter()
+                .map(|(command, reply)| (command.to_owned(), reply))
+                .collect(),
+        );
     }
 
     pub fn set_event_stream(&self, event_stream: EventStream) {
@@ -277,6 +300,7 @@ struct FakeState {
     pending_focus: Option<(String, Instant)>,
     protocol: Protocol,
     event_stream: EventStream,
+    effects: HashMap<String, Vec<(String, Value)>>,
 }
 
 impl FakeState {
@@ -411,6 +435,27 @@ fn handle_fake_request(
         && let Some(window_id) = request.get("window").and_then(Value::as_str)
     {
         state.request_focus(window_id);
+    }
+    let action_name = match command {
+        "action" => typed_action.map(str::to_owned),
+        "msg" => action
+            .split([':', ' '])
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    if let Some(effects) = action_name.and_then(|name| state.effects.get(&name).cloned()) {
+        for (family, reply) in effects {
+            if let Some(data) = reply.get("ok") {
+                let line = json!({"event": family, "data": data});
+                subscribers
+                    .lock()
+                    .expect("fake subscribers lock")
+                    .retain_mut(|subscriber| writeln!(subscriber, "{line}").is_ok());
+            }
+            state.replies.insert(family, reply);
+        }
     }
     state.apply_due_focus();
     let response = if command == "action" {
@@ -576,7 +621,10 @@ impl McpProcess {
 
     pub fn call_text(&mut self, tool: &str, arguments: Value) -> String {
         let response = self.call_tool(tool, arguments);
-        assert!(response.get("error").is_none(), "{tool} failed: {response}");
+        assert!(
+            response.get("error").is_none() && !is_tool_error(&response),
+            "{tool} failed: {response}"
+        );
         text_content(&response)
     }
 }

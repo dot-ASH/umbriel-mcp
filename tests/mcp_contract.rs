@@ -40,8 +40,9 @@ fn canned_replies() -> HashMap<String, Value> {
             "workspaces".to_string(),
             json!({
                 "ok": [
-                    { "id": "HDMI-A-1:1", "name": "1", "output": "HDMI-A-1", "focused": true },
-                    { "id": "DP-1:2", "name": "2", "output": "DP-1", "focused": false }
+                    { "id": "HDMI-A-1:1", "name": "1", "index": 1, "output": "HDMI-A-1", "focused": true, "active": true },
+                    { "id": "DP-1:2", "name": "2", "index": 2, "output": "DP-1", "focused": false, "active": false },
+                    { "id": "DP-1:3", "name": "web", "index": 3, "output": "DP-1", "focused": false, "active": false }
                 ]
             }),
         ),
@@ -54,7 +55,15 @@ fn canned_replies() -> HashMap<String, Value> {
                 ]
             }),
         ),
+        (
+            "focused-window".to_string(),
+            json!({"ok": { "id": "window-a", "app_id": "kitty", "title": "terminal" }}),
+        ),
     ])
+}
+
+fn sent_and_checked(response: &Value) -> bool {
+    !support::is_tool_error(response) || error_message(response).starts_with("unchanged:")
 }
 
 #[test]
@@ -142,14 +151,8 @@ fn mcp_client_receives_compositor_errors_as_tool_errors() {
 
     let response = server.call_tool("list_windows", json!({}));
     let serialized = response.to_string();
-    assert_eq!(
-        response["error"]["code"], -32603,
-        "expected MCP server error: {serialized}"
-    );
     assert!(
-        response["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("window query denied by fake compositor")),
+        error_message(&response).contains("window query denied by fake compositor"),
         "expected compositor error in MCP response, got {serialized}"
     );
 }
@@ -173,7 +176,8 @@ fn assert_refused_by_profile(response: &Value, profile: &str) {
 }
 
 fn assert_not_refused_by_profile(response: &Value) {
-    if let Some(message) = response["error"]["message"].as_str() {
+    if support::is_tool_error(response) {
+        let message = error_message(response);
         assert!(
             !message.contains("profile"),
             "call should have passed the profile check, got: {message}"
@@ -526,17 +530,31 @@ fn concurrent_ocr_calls_do_not_trample_each_other() {
 }
 
 fn windows_on_two_outputs() -> HashMap<String, Value> {
-    HashMap::from([(
-        "windows".to_string(),
-        json!({
-            "ok": [
-                { "id": "left-4", "title": "Figma", "output": "HDMI-A-1", "workspace": "HDMI-A-1:4" },
-                { "id": "right-4", "title": "notes", "output": "DP-1", "workspace": "DP-1:4" },
-                { "id": "right-1", "title": "shell", "output": "DP-1", "workspace": "DP-1:1" },
-                { "id": "named", "title": "chat", "output": "DP-1", "workspace": "DP-1:web" }
-            ]
-        }),
-    )])
+    HashMap::from([
+        (
+            "windows".to_string(),
+            json!({
+                "ok": [
+                    { "id": "left-4", "title": "Figma", "output": "HDMI-A-1", "workspace": "HDMI-A-1:7" },
+                    { "id": "right-4", "title": "notes", "output": "DP-1", "workspace": "DP-1:9" },
+                    { "id": "right-1", "title": "shell", "output": "DP-1", "workspace": "DP-1:2" },
+                    { "id": "named", "title": "chat", "output": "DP-1", "workspace": "DP-1:12" }
+                ]
+            }),
+        ),
+        (
+            "workspaces".to_string(),
+            json!({
+                "ok": [
+                    { "id": "HDMI-A-1:7", "name": "4", "index": 4, "output": "HDMI-A-1", "focused": false },
+                    { "id": "DP-1:2", "name": "1", "index": 1, "output": "DP-1", "focused": true },
+                    { "id": "DP-1:9", "name": "4", "index": 4, "output": "DP-1", "focused": false },
+                    { "id": "DP-1:12", "name": "web", "index": 5, "output": "DP-1", "focused": false },
+                    { "id": "DP-1:13", "name": "6", "index": 6, "output": "DP-1", "focused": false }
+                ]
+            }),
+        ),
+    ])
 }
 
 fn listed_window_ids(server: &mut McpProcess, arguments: Value) -> Vec<String> {
@@ -569,10 +587,76 @@ fn a_bare_workspace_number_lists_that_workspace_on_every_output() {
         vec!["right-4"]
     );
     assert_eq!(
+        listed_window_ids(&mut server, json!({"workspace":"DP-1:9"})),
+        vec!["right-4"]
+    );
+    assert_eq!(
         listed_window_ids(&mut server, json!({"workspace":"web"})),
         vec!["named"]
     );
-    assert!(listed_window_ids(&mut server, json!({"workspace":"14"})).is_empty());
+    assert!(listed_window_ids(&mut server, json!({"workspace":"6"})).is_empty());
+}
+
+#[test]
+fn a_workspace_whose_id_serial_differs_from_its_position_is_still_found_by_position() {
+    let fake = FakeUmbriel::start(windows_on_two_outputs());
+    let mut server = McpProcess::start(&fake.path);
+
+    assert_eq!(
+        listed_window_ids(&mut server, json!({"workspace":"4","output":"HDMI-A-1"})),
+        vec!["left-4"]
+    );
+}
+
+#[test]
+fn an_unknown_workspace_is_refused_with_the_workspaces_that_exist() {
+    let fake = FakeUmbriel::start(windows_on_two_outputs());
+    let mut server = McpProcess::start(&fake.path);
+
+    let message = error_message(&server.call_tool("list_windows", json!({"workspace":"14"})));
+
+    assert!(message.contains("no workspace matches \"14\""), "{message}");
+    assert!(message.contains("HDMI-A-1:4 (id HDMI-A-1:7)"), "{message}");
+}
+
+#[test]
+fn listings_show_each_workspace_by_position_as_well_as_by_id() {
+    let fake = FakeUmbriel::start(windows_on_two_outputs());
+    let mut server = McpProcess::start(&fake.path);
+
+    let workspaces: Value = serde_json::from_str(&text_content(
+        &server.call_tool("list_workspaces", json!({})),
+    ))
+    .expect("workspaces JSON");
+    assert_eq!(workspaces[0]["id"], "HDMI-A-1:7");
+    assert_eq!(workspaces[0]["position"], "HDMI-A-1:4");
+
+    let windows: Value = serde_json::from_str(&text_content(
+        &server.call_tool("list_windows", json!({"workspace":"4","output":"HDMI-A-1"})),
+    ))
+    .expect("windows JSON");
+    assert_eq!(windows[0]["workspace"], "HDMI-A-1:7");
+    assert_eq!(windows[0]["workspace_position"], "HDMI-A-1:4");
+}
+
+#[test]
+fn switching_to_a_name_on_several_monitors_is_refused_with_the_choices() {
+    let mut replies = windows_on_two_outputs();
+    replies.insert(
+        "workspaces".to_string(),
+        json!({"ok": [
+            { "id": "DP-1:12", "name": "web", "index": 5, "output": "DP-1", "focused": true },
+            { "id": "HDMI-A-1:3", "name": "web", "index": 2, "output": "HDMI-A-1", "focused": false }
+        ]}),
+    );
+    let fake = FakeUmbriel::start(replies);
+    let mut server = McpProcess::start(&fake.path);
+
+    let message = error_message(&server.call_tool("switch_workspace", json!({"workspace":"web"})));
+
+    assert!(message.contains("more than one monitor"), "{message}");
+    assert!(message.contains("HDMI-A-1:2"), "{message}");
+    assert!(compositor_actions(&fake).is_empty());
 }
 
 #[test]
@@ -3243,14 +3327,14 @@ fn newer_umbriel_gets_typed_actions_from_the_dedicated_tools() {
         ("toggle_overview", json!({})),
     ] {
         let response = call_and_confirm_launch(&mut server, tool, arguments);
-        assert!(response.get("error").is_none(), "{tool}: {response}");
+        assert!(sent_and_checked(&response), "{tool}: {response}");
     }
 
     assert_eq!(
         typed_actions(&fake),
         vec![
             json!({"cmd": "action", "action": "workspace-switch", "workspace": 2, "output": "DP-1"}),
-            json!({"cmd": "action", "action": "window-move-to-workspace", "workspace": "web"}),
+            json!({"cmd": "action", "action": "window-move-to-workspace", "workspace": 3, "output": "DP-1"}),
             json!({"cmd": "action", "action": "window-focus", "window": "window-b"}),
             json!({"cmd": "action", "action": "window-close"}),
             json!({"cmd": "action", "action": "workspace-set-layout", "layout": "stacking"}),
@@ -3282,7 +3366,7 @@ fn on_newer_umbriel_run_action_takes_either_syntax_through_the_umbriel_command()
     ] {
         let response =
             call_and_confirm_launch(&mut server, "run_action", json!({"action": action}));
-        assert!(response.get("error").is_none(), "{action}: {response}");
+        assert!(sent_and_checked(&response), "{action}: {response}");
     }
 
     assert_eq!(
@@ -3299,10 +3383,11 @@ fn on_newer_umbriel_run_action_takes_either_syntax_through_the_umbriel_command()
 fn on_older_umbriel_run_action_takes_either_syntax_as_name_colon_argument() {
     let (fake, mut server, _record) = start_with_protocol(Protocol::NameColonArgument);
 
-    server.call_text(
+    let switched = server.call_tool(
         "run_action",
         json!({"action": "workspace-switch 2 --output DP-1"}),
     );
+    assert!(sent_and_checked(&switched), "{switched}");
     server.call_text("run_action", json!({"action": "window-focus:abc"}));
 
     assert_eq!(
@@ -3707,8 +3792,9 @@ fn ordinary_actions_never_ask() {
     let (fake, mut server) = start_launcher(Some(start));
 
     server.call_text("run_action", json!({"action": "overview-toggle"}));
-    server.call_text("switch_workspace", json!({"workspace": "2"}));
+    let switched = server.call_tool("switch_workspace", json!({"workspace": "2"}));
 
+    assert!(sent_and_checked(&switched), "{switched}");
     assert!(server.approval_questions.is_empty());
     assert_eq!(compositor_actions(&fake).len(), 2);
 }
@@ -3805,4 +3891,176 @@ fn ws_is_understood_as_workspace_and_looking_at_one_captures_its_windows() {
         let description = tool_description(&mut server, tool);
         assert!(description.contains("(ws)"), "{tool}: {description}");
     }
+}
+
+fn start_on_seat(
+    replies: HashMap<String, Value>,
+    busctl_body: &str,
+) -> (FakeUmbriel, McpProcess, std::path::PathBuf) {
+    let fake = FakeUmbriel::start(replies);
+    let tools = fake_tools_directory(None, None);
+    let record = grim_playing(&tools, &[fixture_frame()]);
+    let logind = support::logind_reporting(busctl_body);
+    let runtime = support::scratch_directory("no-display");
+    let path = format!("{}:{}:/usr/bin", logind.display(), tools.display());
+    let server = McpProcess::start_with_environment(
+        &fake.path,
+        &[],
+        &[
+            ("PATH", path.as_ref()),
+            ("WAYLAND_DISPLAY", "umbriel-mcp-test-no-display".as_ref()),
+            ("XDG_RUNTIME_DIR", runtime.as_os_str()),
+        ],
+    );
+    (fake, server, record)
+}
+
+fn with_an_exclusive_launcher(mut replies: HashMap<String, Value>) -> HashMap<String, Value> {
+    replies.insert(
+        "layers".to_owned(),
+        json!({"ok": [{"namespace": "launcher", "output": "DP-1", "layer": "overlay",
+                       "keyboard_interactivity": "exclusive", "mapped": true}]}),
+    );
+    replies
+}
+
+#[test]
+fn a_locked_session_refuses_captures_waits_and_input_naming_the_lock() {
+    let (_fake, mut server, record) =
+        start_on_seat(one_visible_and_one_hidden_window(), "echo 'b true'");
+
+    for (tool, arguments, nothing_done) in [
+        ("screenshot", json!({}), "nothing was captured"),
+        ("screenshot_with_ocr", json!({}), "nothing was captured"),
+        (
+            "find_text_on_screen",
+            json!({"target": "Save"}),
+            "nothing was searched",
+        ),
+        (
+            "wait_for_change",
+            json!({"timeout_ms": 600}),
+            "nothing was watched",
+        ),
+        (
+            "wait_for_text",
+            json!({"target": "Save", "timeout_ms": 600}),
+            "nothing was watched",
+        ),
+        (
+            "mouse_click",
+            json!({"x": 10, "y": 10}),
+            "nothing was clicked",
+        ),
+        (
+            "click_text",
+            json!({"target": "Save"}),
+            "nothing was clicked",
+        ),
+        ("type_text", json!({"text": "hi"}), "nothing was typed"),
+        (
+            "key_press",
+            json!({"keys": "Return"}),
+            "nothing was pressed",
+        ),
+    ] {
+        let message = error_message(&server.call_tool(tool, arguments));
+        assert!(
+            message.contains("the session is locked"),
+            "{tool}: {message}"
+        );
+        assert!(message.contains(nothing_done), "{tool}: {message}");
+    }
+    assert!(!record.exists(), "grim ran while the session was locked");
+}
+
+#[test]
+fn an_exclusive_layer_is_named_in_screenshots_and_clicks() {
+    let (_fake, mut server, _record) = start_on_seat(
+        with_an_exclusive_launcher(one_visible_and_one_hidden_window()),
+        "echo 'b false'",
+    );
+    let note = "the layer surface \"launcher\" on DP-1 holds the keyboard exclusively";
+
+    let shot = server.call_tool("screenshot", json!({}));
+    assert!(text_content(&shot).contains(note), "{shot}");
+    assert_eq!(
+        shot["result"]["structuredContent"]["blocked_by"][0],
+        format!("{note}, so keys go to it"),
+        "{shot}"
+    );
+
+    let clicked = server.call_tool("mouse_click", json!({"x": 10, "y": 10}));
+    let outcome = clicked["result"]["content"][0]["text"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error_message(&clicked));
+    assert!(outcome.contains(note), "{clicked}");
+}
+
+#[test]
+fn an_exclusive_layer_is_the_reason_a_wait_saw_nothing_change() {
+    let (_fake, mut server, _record) = start_on_seat(
+        with_an_exclusive_launcher(one_visible_and_one_hidden_window()),
+        "echo 'b false'",
+    );
+
+    server.call_text("screenshot", json!({}));
+    let note = server.call_text("wait_for_change", json!({"timeout_ms": 600}));
+
+    assert!(
+        note.contains("Why: the layer surface \"launcher\" on DP-1 holds the keyboard exclusively"),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_quiet_wait_on_a_hidden_window_says_it_is_not_shown() {
+    let (_fake, mut server, _record) =
+        start_on_seat(one_visible_and_one_hidden_window(), "echo 'b false'");
+
+    server.call_text("screenshot", json!({"window_id": "hidden"}));
+    let changed = server.call_tool(
+        "wait_for_change",
+        json!({"window_id": "hidden", "timeout_ms": 600}),
+    );
+    let found = server.call_tool(
+        "wait_for_text",
+        json!({"window_id": "hidden", "target": "never shown", "timeout_ms": 600}),
+    );
+
+    for response in [&changed, &found] {
+        let text = text_content(response);
+        assert!(
+            text.contains("Why: window hidden (?, \"Figma\") is not shown"),
+            "{text}"
+        );
+        assert!(
+            response["result"]["structuredContent"]["why"]
+                .as_str()
+                .is_some_and(|why| why.contains("is not shown")),
+            "{response}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_is_a_tool_result_marked_as_an_error_and_an_unknown_tool_is_a_protocol_error() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut server = McpProcess::start(&fake.path);
+
+    let refused = server.call_tool("switch_workspace", json!({"workspace": "nowhere"}));
+    let unknown = server.call_tool("no_such_tool", json!({}));
+
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused.get("error").is_none(), "{refused}");
+    assert!(
+        error_message(&refused).contains("no workspace matches"),
+        "{refused}"
+    );
+    assert!(
+        support::protocol_error_message(&unknown).contains("no_such_tool")
+            || support::protocol_error_message(&unknown).contains("tool not found"),
+        "{unknown}"
+    );
 }
