@@ -38,9 +38,7 @@ impl Seen {
     }
 
     pub fn window(&self, window_id: &str) -> Option<&Value> {
-        self.windows
-            .iter()
-            .find(|window| window.get("id").and_then(Value::as_str) == Some(window_id))
+        crate::placement::window_by_id(&self.windows, window_id)
     }
 
     pub fn window_ids(&self) -> Vec<String> {

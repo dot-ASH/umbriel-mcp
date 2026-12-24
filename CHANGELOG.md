@@ -4,6 +4,12 @@
 
 ### Breaking
 
+- Pointer results changed wording. `mouse_move` returns `moved the pointer at screen (x, y),
+  over …` instead of `pointer at x,y`. `mouse_click` adds `, over …` after the screen point.
+  `mouse_drag` names both points as `screen (x, y), over …`.
+- A whole-screen capture's mapping now covers the monitors' logical area rather than the
+  captured pixels, so on a scaled monitor its `covers` and conversion factors change.
+
 - Compositor actions check their effect in Umbriel's live state before answering, instead of
   returning `ok: <action>` as soon as Umbriel accepts the request.
   - `switch_workspace`, `move_window_to_workspace`, `toggle_floating`, `toggle_fullscreen`,
@@ -38,6 +44,20 @@
   of a black image or input sent to the lock screen.
 
 ### Added
+
+- Screenshots, OCR captures and settled `wait_for_change` pictures return a capture handle such
+  as `c7`. `mouse_click`, `mouse_move`, `mouse_drag` and `mouse_scroll` take `capture` with `x`
+  and `y` in that image's pixels. The last 20 handles are kept. A handle is refused when its
+  window moved, resized, closed or changed monitor, or a covered monitor's geometry or scale
+  changed, and the refusal names the change.
+- Captures list each monitor they cover with its logical geometry and scale, and say when a
+  monitor is scaled. Every tool description says coordinates are logical pixels.
+- Pointer results name the screen point and the window or layer under it, for moves, clicks and
+  both ends of a drag, as scrolling already did. Any pointer input through a window capture's
+  handle onto a point that is now covered by another window or a layer, off its monitor, or on
+  a window no longer on screen is refused, naming the cause. A point given in absolute
+  coordinates or through a monitor or region handle has no target window, so it is not refused;
+  the result names what is under it.
 
 - `list_windows` gives each window a `workspace_position` such as `DP-1:4`, and
   `list_workspaces` gives each workspace a `position`.

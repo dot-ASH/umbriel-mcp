@@ -267,6 +267,23 @@ fn grim(extra_args: &[String]) -> Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
+fn whole_screen_area() -> Option<crate::placement::Rect> {
+    let areas: Vec<_> = crate::handles::monitors(&crate::ipc::listed("outputs"))
+        .into_iter()
+        .map(|monitor| monitor.area)
+        .collect();
+    let left = areas.iter().map(|area| area.x).min()?;
+    let top = areas.iter().map(|area| area.y).min()?;
+    let right = areas.iter().map(|area| area.x + area.width).max()?;
+    let bottom = areas.iter().map(|area| area.y + area.height).max()?;
+    Some(crate::placement::Rect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
 fn output_area(output_name: &str) -> Option<crate::placement::Rect> {
     crate::placement::output_rect(&crate::ipc::listed("outputs"), output_name)
 }
@@ -436,7 +453,14 @@ pub fn capture(area: &Area, max_width: u32) -> Result<Capture> {
             Ok(Capture::from_png(&png, (region.x, region.y), max_width)?
                 .covering_screen_area(i64::from(region.width), i64::from(region.height)))
         }
-        Area::WholeScreen => Capture::from_png(&grim(&[])?, (0, 0), max_width),
+        Area::WholeScreen => {
+            let png = grim(&[])?;
+            match whole_screen_area() {
+                Some(area) => Ok(Capture::from_png(&png, (area.x, area.y), max_width)?
+                    .covering_screen_area(area.width, area.height)),
+                None => Capture::from_png(&png, (0, 0), max_width),
+            }
+        }
     }
 }
 

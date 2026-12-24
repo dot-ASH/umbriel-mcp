@@ -56,6 +56,12 @@ fn number(entry: &Value, key: &str) -> Option<i64> {
     entry.get(key)?.as_i64()
 }
 
+pub fn window_by_id<'a>(windows: &'a [Value], window_id: &str) -> Option<&'a Value> {
+    windows
+        .iter()
+        .find(|window| window.get("id").and_then(Value::as_str) == Some(window_id))
+}
+
 pub fn window_rect(window: &Value) -> Option<Rect> {
     Some(Rect {
         x: number(window, "x")?,

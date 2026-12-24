@@ -214,9 +214,7 @@ pub fn listed(command: &str) -> Vec<Value> {
 
 pub fn window_placement(window_id: &str) -> Result<WindowPlacement> {
     let all_windows = windows()?;
-    let matching = all_windows
-        .iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(window_id))
+    let matching = crate::placement::window_by_id(&all_windows, window_id)
         .cloned()
         .ok_or_else(|| anyhow!("no window with id {window_id}"))?;
     let outputs = listed("outputs");

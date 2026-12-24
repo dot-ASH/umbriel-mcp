@@ -241,10 +241,15 @@ pub fn input_block(lock: SessionLock, overview_open: Option<bool>, layers: &[Val
         );
     }
     for layer in exclusive_keyboard_layers(layers) {
+        let output = text_field(&layer, "output");
+        let on_output = if output.is_empty() {
+            String::new()
+        } else {
+            format!(" on {output}")
+        };
         notes.push(format!(
-            "the layer surface \"{}\" on {} holds the keyboard exclusively, so keys go to it",
-            text_field(&layer, "namespace"),
-            text_field(&layer, "output")
+            "the layer surface \"{}\"{on_output} holds the keyboard exclusively, so keys go to it",
+            text_field(&layer, "namespace")
         ));
     }
     InputBlock {
@@ -582,6 +587,19 @@ mod tests {
         assert!(
             super::why_nothing_changed(&overview, super::Watched::Area, &[])
                 .starts_with("the workspace overview is open")
+        );
+    }
+
+    #[test]
+    fn a_layer_without_an_output_is_named_without_one() {
+        let layers = [serde_json::json!({"namespace": "menu", "layer": "overlay",
+                                         "keyboard_interactivity": "exclusive", "mapped": true})];
+
+        let block = super::input_block(super::SessionLock::Unlocked, Some(false), &layers);
+
+        assert_eq!(
+            block.notes,
+            ["the layer surface \"menu\" holds the keyboard exclusively, so keys go to it"]
         );
     }
 }

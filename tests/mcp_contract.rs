@@ -4064,3 +4064,204 @@ fn a_refusal_is_a_tool_result_marked_as_an_error_and_an_unknown_tool_is_a_protoc
         "{unknown}"
     );
 }
+
+fn shown_window_at(x: i64, width: i64) -> Value {
+    json!({"ok": [
+        { "id": "shown", "title": "editor", "output": "DP-1", "workspace": "DP-1:1",
+          "visible": true, "x": x, "y": 46, "w": width, "h": 500 },
+        { "id": "hidden", "title": "Figma", "output": "HDMI-A-1", "workspace": "HDMI-A-1:4",
+          "visible": false, "x": 12, "y": 46, "w": 1896, "h": 1022 }
+    ]})
+}
+
+fn one_visible_window_on_two_monitors() -> HashMap<String, Value> {
+    let mut replies = one_visible_and_one_hidden_window();
+    replies.insert(
+        "outputs".to_owned(),
+        json!({"ok": [
+            { "name": "HDMI-A-1", "position": {"x": 0, "y": 0}, "logical_size": {"width": 1920, "height": 1080} },
+            { "name": "DP-1", "position": {"x": 1920, "y": 0}, "logical_size": {"width": 1920, "height": 1080} }
+        ]}),
+    );
+    replies
+}
+
+#[test]
+fn a_screenshot_returns_a_capture_handle_that_clicks_take_in_image_pixels() {
+    let (_fake, mut server) = start_capturing_on(one_visible_window_on_two_monitors());
+
+    let shot = server.call_tool("screenshot", json!({"window_id": "shown"}));
+    assert_eq!(
+        shot["result"]["structuredContent"]["capture"], "c1",
+        "{shot}"
+    );
+    assert!(text_content(&shot).contains("capture: c1"), "{shot}");
+    assert_eq!(shot["result"]["structuredContent"]["image_width"], 1024);
+
+    let clicked = server.call_tool("mouse_click", json!({"capture": "c1", "x": 512, "y": 144}));
+    let moved = server.call_tool("mouse_move", json!({"capture": "c1", "x": 0, "y": 0}));
+
+    assert!(
+        error_message(&clicked).contains("screen (2382, 296)"),
+        "{clicked}"
+    );
+    assert!(
+        error_message(&moved).contains("screen (1932, 46)"),
+        "{moved}"
+    );
+}
+
+#[test]
+fn a_click_through_the_handle_of_a_window_that_has_since_resized_or_moved_is_refused_with_where_it_is_now()
+ {
+    let (fake, mut server) = start_capturing_on(one_visible_window_on_two_monitors());
+    server.call_text("screenshot", json!({"window_id": "shown"}));
+
+    fake.set_reply("windows", shown_window_at(1932, 450));
+    let resized = error_message(
+        &server.call_tool("mouse_click", json!({"capture": "c1", "x": 512, "y": 144})),
+    );
+    fake.set_reply("windows", shown_window_at(2400, 900));
+    let moved = error_message(
+        &server.call_tool("mouse_move", json!({"capture": "c1", "x": 512, "y": 144})),
+    );
+
+    assert_eq!(
+        resized,
+        "capture c1 is stale: window shown moved or resized: it was 1932,46 900x500 when \
+         captured and is now 1932,46 450x500; take a new screenshot"
+    );
+    assert!(
+        moved.contains("it was 1932,46 900x500 when captured and is now 2400,46 900x500"),
+        "{moved}"
+    );
+}
+
+#[test]
+fn an_unknown_capture_handle_or_one_mixed_with_a_window_is_refused() {
+    let (_fake, mut server) = start_capturing_on(one_visible_window_on_two_monitors());
+    server.call_text("screenshot", json!({"window_id": "shown"}));
+
+    let unknown =
+        error_message(&server.call_tool("mouse_move", json!({"capture": "c9", "x": 1, "y": 1})));
+    let mixed = error_message(&server.call_tool(
+        "mouse_click",
+        json!({"capture": "c1", "window_id": "shown", "x": 1, "y": 1}),
+    ));
+    let outside = error_message(
+        &server.call_tool("mouse_click", json!({"capture": "c1", "x": 1024, "y": 1})),
+    );
+
+    assert!(unknown.contains("unknown capture \"c9\""), "{unknown}");
+    assert!(mixed.contains("capture or window_id, not both"), "{mixed}");
+    assert!(
+        outside.contains("outside the image, which is 1024x288 pixels"),
+        "{outside}"
+    );
+}
+
+fn start_capturing_on(replies: HashMap<String, Value>) -> (FakeUmbriel, McpProcess) {
+    let fake = FakeUmbriel::start(replies);
+    let tools = fake_tools_directory(None, None);
+    grim_playing(&tools, &[fixture_frame()]);
+    let server = start_without_a_real_display(&fake, &tools);
+    (fake, server)
+}
+
+fn a_floating_picker_over_the_editor() -> HashMap<String, Value> {
+    let mut replies = desktop_with_scrolling_and_overlays(json!([]));
+    let mut windows = replies["windows"]["ok"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    windows.push(
+        json!({ "id": "picker", "app_id": "gtk-picker", "title": "Open File", "pid": 500,
+                         "output": "DP-1", "workspace": "DP-1:1", "visible": true, "floating": true,
+                         "x": 2000, "y": 100, "w": 300, "h": 300 }),
+    );
+    replies.insert("windows".to_owned(), json!({ "ok": windows }));
+    replies
+}
+
+#[test]
+fn a_click_through_a_handle_onto_a_point_now_covered_by_a_layer_or_window_is_refused_naming_it() {
+    let (_menu_fake, mut under_menu) = start_capturing_on(desktop_with_scrolling_and_overlays(
+        session_menu_over_the_editor(),
+    ));
+    under_menu.call_text("screenshot", json!({"window_id": "editor"}));
+    let covered_by_layer = error_message(
+        &under_menu.call_tool("mouse_click", json!({"capture": "c1", "x": 532, "y": 146})),
+    );
+
+    let (_picker_fake, mut under_picker) = start_capturing_on(a_floating_picker_over_the_editor());
+    under_picker.call_text("screenshot", json!({"window_id": "editor"}));
+    let covered_by_window = error_message(
+        &under_picker.call_tool("mouse_click", json!({"capture": "c1", "x": 191, "y": 89})),
+    );
+    let clear = error_message(
+        &under_picker.call_tool("mouse_click", json!({"capture": "c1", "x": 900, "y": 250})),
+    );
+
+    assert!(
+        covered_by_layer.contains("screen point (2400, 300)")
+            && covered_by_layer.contains("noctalia-session-menu"),
+        "{covered_by_layer}"
+    );
+    assert!(
+        covered_by_window.contains("screen point (2100, 201)")
+            && covered_by_window.contains("picker"),
+        "{covered_by_window}"
+    );
+    assert!(clear.contains("could not move the pointer"), "{clear}");
+}
+
+#[test]
+fn capture_metadata_gives_each_covered_monitors_logical_size_and_scale() {
+    let mut replies = desktop_with_scrolling_and_overlays(json!([]));
+    replies.insert(
+        "outputs".to_owned(),
+        json!({"ok": [
+            { "name": "HDMI-A-1", "position": {"x": 0, "y": 0}, "logical_size": {"width": 1920, "height": 1080}, "scale": 1.0 },
+            { "name": "DP-1", "position": {"x": 1920, "y": 0}, "logical_size": {"width": 1920, "height": 1080}, "scale": 2.0 }
+        ]}),
+    );
+    let (_fake, mut server) = start_capturing_on(replies);
+
+    let shot = server.call_tool("screenshot", json!({"window_id": "editor"}));
+
+    assert_eq!(
+        shot["result"]["structuredContent"]["monitors"],
+        json!([{"name": "DP-1", "scale": 2.0,
+                "logical": {"x": 1920, "y": 0, "width": 1920, "height": 1080}}]),
+        "{shot}"
+    );
+    assert!(
+        text_content(&shot)
+            .contains("DP-1 is scaled 2x; every coordinate here is in logical pixels"),
+        "{shot}"
+    );
+}
+
+#[test]
+fn a_whole_screen_capture_on_a_scaled_monitor_covers_the_logical_screen() {
+    let mut replies = one_visible_window_on_two_monitors();
+    replies.insert(
+        "outputs".to_owned(),
+        json!({"ok": [{ "name": "DP-1", "position": {"x": 0, "y": 0},
+                        "logical_size": {"width": 1920, "height": 540}, "scale": 2.0 }]}),
+    );
+    let (_fake, mut server) = start_capturing_on(replies);
+
+    let shot = server.call_tool("screenshot", json!({}));
+    let clicked = server.call_tool("mouse_move", json!({"capture": "c1", "x": 1023, "y": 287}));
+
+    assert_eq!(
+        shot["result"]["structuredContent"]["covers"],
+        json!({"x": 0, "y": 0, "width": 1920, "height": 540}),
+        "{shot}"
+    );
+    assert!(
+        error_message(&clicked).contains("screen (1919, 539)"),
+        "{clicked}"
+    );
+}

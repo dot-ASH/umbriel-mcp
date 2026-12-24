@@ -350,8 +350,15 @@ where it was meant to go:
   menu, overlay, floating window or an overlapping tile is refused, so the pointer never lands
   on something else. Umbriel reports a window's own size, which can be larger than its tile;
   the part outside the tile cannot receive the pointer.
-- After typing, pressing, clicking or dragging, the result says which window has keyboard
-  focus.
+- They also take a `capture`, the handle a screenshot returned (such as `c7`), with `x` and `y`
+  in that image's own pixels, so no coordinate conversion is needed. The last 20 handles are
+  kept. A window capture's handle is refused once the window has moved, resized, closed or
+  changed monitor, or its monitor's scale changed; a monitor or region capture's handle once its
+  monitor's geometry or scale changed. The refusal says what changed: take a new screenshot.
+- Every coordinate is in logical pixels, the space Umbriel lays windows out in. Only a capture
+  handle's `x` and `y` are image pixels.
+- Pointer results name the screen point and the window or layer under it. After typing,
+  pressing, clicking or dragging, the result also says which window has keyboard focus.
 - `mouse_scroll` turns the wheel by whole notches (1 to 100, default 3) up, down, left or
   right, as a real mouse wheel does, so apps that only react to wheel notches (egui apps, for
   example) scroll too. The result names the screen point and the window under it.
@@ -450,7 +457,8 @@ waits for you.
 - `save_to` also saves the full-resolution capture as a PNG at an absolute path (or `~/...`).
   It must end in `.png`, and an existing file is replaced only if it is already a PNG.
 - On a scaled monitor, image coordinates are converted to the screen's logical coordinates,
-  which is what clicks use.
+  which is what clicks use. Captures list each monitor they cover with its logical geometry and
+  scale.
 - `wait_for_text` waits until text appears. `wait_for_change` waits until a window, monitor or
   region differs from your previous capture of it and then stops changing, and returns the
   settled picture; if nothing changed, it says so. Both give up after 10 seconds by default
@@ -471,7 +479,7 @@ position or a name and accept an optional `/output` suffix, which the `workspace
 `output` arguments build for you.
 
 Screenshots are downscaled to 1024px wide by default and returned as JPEG alongside a
-coordinate-mapping note, so screen coordinates can be recovered from image coordinates.
+coordinate-mapping note and a capture handle, so a click can be given in image pixels.
 OCR is different: it always runs on the full-resolution capture, because recognising text in
 the downscaled preview finds nothing. `find_text_on_screen` and `click_text` therefore report
 absolute screen coordinates directly, and match multi-word phrases such as `Open File`.

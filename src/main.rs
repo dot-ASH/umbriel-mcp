@@ -5,6 +5,7 @@ mod checks;
 mod compositor;
 mod config_edit;
 mod doctor;
+mod handles;
 mod input;
 mod ipc;
 mod keyboard;
@@ -40,7 +41,7 @@ use rmcp::transport::stdio;
 use rmcp::{Peer, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn failed(error: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(format!("{error:#}"), None)
@@ -228,58 +229,62 @@ fn point_in_window(window_id: &str, x: i32, y: i32) -> Result<(i32, i32), ErrorD
     Ok((screen_x as i32, screen_y as i32))
 }
 
-fn pointer_target(
-    window_id: Option<&str>,
-    x: Option<i32>,
-    y: Option<i32>,
-) -> Result<Option<(i32, i32)>, ErrorData> {
-    match (window_id, x, y) {
-        (None, None, None) => Ok(None),
-        (Some(id), Some(x), Some(y)) => point_in_window(id, x, y).map(Some),
-        (None, Some(x), Some(y)) => Ok(Some((x, y))),
-        _ => Err(ErrorData::invalid_params(
-            "give both x and y (and window_id to make them relative to a window), or none of them \
-             to click where the pointer is",
-            None,
-        )),
-    }
-}
-
 const DEFAULT_SCROLL_NOTCHES: i32 = 3;
 
-fn describe_scroll(
-    turn: input::WheelTurn,
-    target: Option<(i32, i32)>,
-    under: Result<placement::Under, String>,
-) -> String {
+fn wheel_turn_text(turn: input::WheelTurn) -> String {
     let unit = if turn.notches == 1 {
         "notch"
     } else {
         "notches"
     };
-    let turned = format!("scrolled {} {} {unit}", turn.direction.name(), turn.notches);
-    let Some((x, y)) = target else {
-        return format!(
-            "{turned} where the pointer is; Umbriel does not report where that is, so pass x and \
-             y to have the point and the window under it named"
-        );
-    };
-    match under {
-        Ok(placement::Under::Surface(surface)) => {
-            format!("{turned} at screen ({x}, {y}), over {surface}")
-        }
-        Ok(placement::Under::Several(surfaces)) => format!(
-            "{turned} at screen ({x}, {y}), over one of {}; Umbriel does not say which of them \
-             is on top",
-            surfaces.join(" or ")
-        ),
-        Ok(placement::Under::Nothing) => {
-            format!("{turned} at screen ({x}, {y}), over no window")
-        }
-        Err(reason) => {
-            format!("{turned} at screen ({x}, {y}); could not ask Umbriel what is there: {reason}")
+    format!("scrolled {} {} {unit}", turn.direction.name(), turn.notches)
+}
+
+struct PointedAt {
+    point: (i32, i32),
+    under: Result<placement::Under, String>,
+}
+
+impl PointedAt {
+    fn at(point: (i32, i32)) -> PointedAt {
+        PointedAt {
+            point,
+            under: surface_at(point.0, point.1),
         }
     }
+
+    fn described(self) -> String {
+        let (x, y) = self.point;
+        match self.under {
+            Ok(placement::Under::Surface(surface)) => format!("screen ({x}, {y}), over {surface}"),
+            Ok(placement::Under::Several(surfaces)) => format!(
+                "screen ({x}, {y}), over one of {}; Umbriel does not say which of them is on top",
+                surfaces.join(" or ")
+            ),
+            Ok(placement::Under::Nothing) => format!("screen ({x}, {y}), over no window"),
+            Err(reason) => {
+                format!("screen ({x}, {y}); could not ask Umbriel what is there: {reason}")
+            }
+        }
+    }
+}
+
+fn describe_pointer_action(done: &str, target: Option<PointedAt>) -> String {
+    match target {
+        Some(pointed_at) => format!("{done} at {}", pointed_at.described()),
+        None => format!(
+            "{done} where the pointer is; Umbriel does not report where that is, so pass x and y \
+             to have the point and the window under it named"
+        ),
+    }
+}
+
+fn describe_drag(button: &str, from: PointedAt, to: PointedAt) -> String {
+    format!(
+        "dragged {button} from {}, to {}",
+        from.described(),
+        to.described()
+    )
 }
 
 fn surface_at(x: i32, y: i32) -> Result<placement::Under, String> {
@@ -598,12 +603,45 @@ struct SpawnRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PointerPosition {
-    /// Absolute screen x, or relative to the window's top-left when window_id is given
+    /// Screen x in logical pixels, or relative to window_id's top-left, or a pixel of the capture
+    /// image
     x: i32,
-    /// Absolute screen y, or relative to the window's top-left when window_id is given
+    /// Screen y in logical pixels, or relative to window_id's top-left, or a pixel of the capture
+    /// image
     y: i32,
-    /// Make x and y relative to this window; refused if it is not on screen
+    #[serde(flatten)]
+    place: PointerPlace,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct PointerPlace {
+    /// Make x and y relative to this window's top-left, in logical pixels; refused if it is not
+    /// on screen
     window_id: Option<String>,
+    /// Make x and y pixels of this screenshot's image, using the handle screenshot returned (such
+    /// as "c7"); refused when what it shows has moved or changed since
+    capture: Option<String>,
+}
+
+enum PointSpace<'a> {
+    Screen,
+    Window(&'a str),
+    Capture(&'a str),
+}
+
+impl PointerPlace {
+    fn space(&self) -> Result<PointSpace<'_>, ErrorData> {
+        match (self.window_id.as_deref(), self.capture.as_deref()) {
+            (Some(_), Some(_)) => Err(ErrorData::invalid_params(
+                "pass capture or window_id, not both: capture takes the screenshot image's \
+                 pixels, window_id the window's own",
+                None,
+            )),
+            (Some(window_id), None) => Ok(PointSpace::Window(window_id)),
+            (None, Some(capture)) => Ok(PointSpace::Capture(capture)),
+            (None, None) => Ok(PointSpace::Screen),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -612,12 +650,14 @@ struct ClickRequest {
     button: Option<String>,
     /// Issue a double click
     double: Option<bool>,
-    /// Click at this x instead of where the pointer is: absolute, or relative to window_id
+    /// Click at this x instead of where the pointer is: logical screen pixels, or relative to
+    /// window_id or capture
     x: Option<i32>,
-    /// Click at this y instead of where the pointer is: absolute, or relative to window_id
+    /// Click at this y instead of where the pointer is: logical screen pixels, or relative to
+    /// window_id or capture
     y: Option<i32>,
-    /// Click inside this window at x, y relative to its top-left; refused if it is not on screen
-    window_id: Option<String>,
+    #[serde(flatten)]
+    place: PointerPlace,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -626,12 +666,14 @@ struct ScrollRequest {
     direction: Option<String>,
     /// Wheel notches to turn, 1 to 100; 3 by default
     amount: Option<i32>,
-    /// Scroll at this x instead of where the pointer is: absolute, or relative to window_id
+    /// Scroll at this x instead of where the pointer is: logical screen pixels, or relative to
+    /// window_id or capture
     x: Option<i32>,
-    /// Scroll at this y instead of where the pointer is: absolute, or relative to window_id
+    /// Scroll at this y instead of where the pointer is: logical screen pixels, or relative to
+    /// window_id or capture
     y: Option<i32>,
-    /// Scroll inside this window at x, y relative to its top-left; refused if it is not on screen
-    window_id: Option<String>,
+    #[serde(flatten)]
+    place: PointerPlace,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -642,8 +684,8 @@ struct DragRequest {
     to_y: i32,
     /// left, right, middle or side
     button: Option<String>,
-    /// Make both points relative to this window's top-left; refused if it is not on screen
-    window_id: Option<String>,
+    #[serde(flatten)]
+    place: PointerPlace,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -666,11 +708,13 @@ struct KeyRequest {
 
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 struct RegionRequest {
-    /// Left edge in absolute screen coordinates
+    /// Left edge in logical screen pixels
     x: i64,
-    /// Top edge in absolute screen coordinates
+    /// Top edge in logical screen pixels
     y: i64,
+    /// Width in logical pixels
     width: u32,
+    /// Height in logical pixels
     height: u32,
 }
 
@@ -694,8 +738,13 @@ fn area_from(
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
 }
 
-fn capture_description(shot: &screen::Capture, notes: &[String]) -> String {
+fn capture_description(
+    shot: &screen::Capture,
+    notes: &[String],
+    remembered: &handles::RememberedCapture,
+) -> String {
     std::iter::once(shot.coordinate_note())
+        .chain(std::iter::once(remembered.description()))
         .chain(notes.iter().cloned())
         .collect::<Vec<_>>()
         .join("\n")
@@ -718,6 +767,7 @@ fn capture_facts(
     shot: &screen::Capture,
     notes: &[String],
     saved_to: Option<&std::path::Path>,
+    remembered: &handles::RememberedCapture,
 ) -> serde_json::Value {
     let unix_ms = shot
         .captured_at
@@ -725,6 +775,8 @@ fn capture_facts(
         .unwrap_or_default()
         .as_millis() as u64;
     let mut facts = serde_json::json!({
+        "capture": remembered.handle,
+        "monitors": remembered.monitor_facts(),
         "area": area_facts(area),
         "image_width": shot.encoded_width,
         "image_height": shot.encoded_height,
@@ -815,9 +867,7 @@ fn why_the_wait_was_quiet(area: &screen::Area) -> String {
     let watched = match area {
         screen::Area::Window(id) => seat::Watched::Window {
             id,
-            entry: windows
-                .iter()
-                .find(|window| window.get("id").and_then(serde_json::Value::as_str) == Some(id)),
+            entry: placement::window_by_id(&windows, id),
         },
         _ => seat::Watched::Area,
     };
@@ -1064,6 +1114,7 @@ struct UmbrielServer {
     recorder: Arc<recording::Recorder>,
     watcher: Arc<watching::Watcher>,
     pending_launches: Arc<approval::PendingLaunches>,
+    captures: Arc<Mutex<handles::CaptureHandles>>,
 }
 
 enum Chosen {
@@ -1127,6 +1178,88 @@ impl UmbrielServer {
             recorder: Arc::default(),
             watcher: Arc::default(),
             pending_launches: Arc::default(),
+            captures: Arc::default(),
+        }
+    }
+
+    fn remember_capture(
+        &self,
+        area: &screen::Area,
+        shot: &screen::Capture,
+    ) -> handles::RememberedCapture {
+        let listed = |command: &str| {
+            ipc::query(command)
+                .ok()
+                .and_then(|listing| listing.as_array().cloned())
+                .unwrap_or_default()
+        };
+        let captured = handles::CapturedArea::taken(
+            area,
+            placement::Rect {
+                x: shot.origin_x,
+                y: shot.origin_y,
+                width: i64::from(shot.screen_width),
+                height: i64::from(shot.screen_height),
+            },
+            (shot.encoded_width, shot.encoded_height),
+            &listed("windows"),
+            &listed("outputs"),
+        );
+        handles::RememberedCapture {
+            handle: self
+                .captures
+                .lock()
+                .expect("capture handles lock")
+                .remember(captured.clone()),
+            captured,
+        }
+    }
+
+    fn point_in_capture(&self, handle: &str, x: i32, y: i32) -> Result<(i32, i32), ErrorData> {
+        let refusal = |reason: String| ErrorData::invalid_params(reason, None);
+        let captured = self
+            .captures
+            .lock()
+            .expect("capture handles lock")
+            .recall(handle)
+            .map_err(refusal)?;
+        let windows = ipc::windows().map_err(failed)?;
+        if let Some(reason) = captured.stale_because(&windows, &ipc::listed("outputs")) {
+            return Err(refusal(format!(
+                "capture {} is stale: {reason}; take a new screenshot",
+                handle.trim()
+            )));
+        }
+        let (screen_x, screen_y) = captured.screen_point(x, y).map_err(refusal)?;
+        if let handles::Covered::Window { window_id, .. } = &captured.covered {
+            let placement = ipc::window_placement(window_id).map_err(failed)?;
+            refuse_unreachable_point(window_id, &placement, screen_x, screen_y)?;
+        }
+        Ok((screen_x as i32, screen_y as i32))
+    }
+
+    fn screen_point(&self, place: &PointerPlace, x: i32, y: i32) -> Result<(i32, i32), ErrorData> {
+        match place.space()? {
+            PointSpace::Screen => Ok((x, y)),
+            PointSpace::Window(id) => point_in_window(id, x, y),
+            PointSpace::Capture(handle) => self.point_in_capture(handle, x, y),
+        }
+    }
+
+    fn optional_screen_point(
+        &self,
+        place: &PointerPlace,
+        x: Option<i32>,
+        y: Option<i32>,
+    ) -> Result<Option<PointedAt>, ErrorData> {
+        match (x, y) {
+            (Some(x), Some(y)) => Ok(Some(PointedAt::at(self.screen_point(place, x, y)?))),
+            (None, None) if place.window_id.is_none() && place.capture.is_none() => Ok(None),
+            _ => Err(ErrorData::invalid_params(
+                "give both x and y (with window_id or capture to make them relative to a window \
+                 or a screenshot), or none of them to act where the pointer is",
+                None,
+            )),
         }
     }
 
@@ -1312,7 +1445,7 @@ impl UmbrielServer {
 #[tool_router]
 impl UmbrielServer {
     #[tool(
-        description = "List the windows open on this desktop with id, app_id, title, geometry, monitor and workspace (ws); filter by workspace, output, app_id or pid. Use it to answer what is open or what is on workspace 4; pass workspace \"4\" for that workspace on every monitor, a name, \"DP-1:4\" for one monitor's fourth workspace, or the id from list_workspaces. workspace is Umbriel's workspace id, which is not always the position; workspace_position gives the monitor and position. has_keyboard_focus is true for the one window that receives typing. on_screen is fully, partly, scrolled_out_of_view (on the shown workspace but scrolled away) or hidden (another workspace, minimized or a hidden tab). Umbriel's own visible means only that its workspace is shown, and its focused is each workspace's remembered focus, true on several windows at once; detail adds those and every other field Umbriel reports."
+        description = "List the windows open on this desktop with id, app_id, title, geometry, monitor and workspace (ws); filter by workspace, output, app_id or pid. Use it to answer what is open or what is on workspace 4; pass workspace \"4\" for that workspace on every monitor, a name, \"DP-1:4\" for one monitor's fourth workspace, or the id from list_workspaces. workspace is Umbriel's workspace id, which is not always the position; workspace_position gives the monitor and position. has_keyboard_focus is true for the one window that receives typing. on_screen is fully, partly, scrolled_out_of_view (on the shown workspace but scrolled away) or hidden (another workspace, minimized or a hidden tab). Umbriel's own visible means only that its workspace is shown, and its focused is each workspace's remembered focus, true on several windows at once; detail adds those and every other field Umbriel reports. Geometry is in logical pixels, the same space every tool uses."
     )]
     fn list_windows(
         &self,
@@ -1381,7 +1514,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "List this desktop's monitors (outputs): name, position, size, current mode, scale, focus and the workspace each one shows. Pass detail for every mode and field."
+        description = "List this desktop's monitors (outputs): name, position, size, current mode, scale, focus and the workspace each one shows. Pass detail for every mode and field. Position and logical_size are logical pixels, the space every other tool uses; scale says how many captured pixels make one."
     )]
     fn list_outputs(
         &self,
@@ -1395,7 +1528,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Get the window that currently has focus on this desktop. has_keyboard_focus is false when the lock screen or a layer surface such as a launcher holds the keyboard instead; input_state says which."
+        description = "Get the window that currently has focus on this desktop. has_keyboard_focus is false when the lock screen or a layer surface such as a launcher holds the keyboard instead; input_state says which. Geometry is in logical pixels."
     )]
     fn get_active_window(
         &self,
@@ -1418,7 +1551,9 @@ impl UmbrielServer {
         as_pretty_json(seat::input_state())
     }
 
-    #[tool(description = "List layer-shell surfaces such as bars, panels and wallpapers.")]
+    #[tool(
+        description = "List layer-shell surfaces such as bars, panels and wallpapers, with their geometry in logical pixels."
+    )]
     fn list_layers(&self) -> Result<String, ErrorData> {
         as_pretty_json(ipc::listing("layers").map_err(failed)?)
     }
@@ -1701,24 +1836,24 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Move the pointer to absolute screen coordinates, or to x, y inside a window when window_id is given."
+        description = "Move the pointer to screen coordinates in logical pixels, to x, y inside a window (window_id), or to x, y in a screenshot's image (capture, the handle screenshot returned). Reports the screen point and the window or layer under it."
     )]
     fn mouse_move(
         &self,
         Parameters(position): Parameters<PointerPosition>,
     ) -> Result<String, ErrorData> {
         guarded_input("the pointer was not moved", || {
-            let (x, y) = match &position.window_id {
-                Some(id) => point_in_window(id, position.x, position.y)?,
-                None => (position.x, position.y),
-            };
+            let (x, y) = self.screen_point(&position.place, position.x, position.y)?;
             move_pointer_to(x, y)?;
-            Ok(format!("pointer at {x},{y}"))
+            Ok(describe_pointer_action(
+                "moved the pointer",
+                Some(PointedAt::at((x, y))),
+            ))
         })
     }
 
     #[tool(
-        description = "Click a mouse button where the pointer is, at absolute x, y, or at x, y inside a window (window_id, coordinates from its top-left; refused if it is not on screen). Reports which window has focus afterwards."
+        description = "Click a mouse button where the pointer is, at screen x, y in logical pixels, at x, y inside a window (window_id, from its top-left), or at x, y in a screenshot's image (capture, the handle screenshot returned, so no coordinate conversion is needed). Refused when the target window is not on screen, has moved since the screenshot, or something is drawn over the point. Reports the screen point, the window or layer under it, and which window has focus afterwards."
     )]
     fn mouse_click(
         &self,
@@ -1726,20 +1861,21 @@ impl UmbrielServer {
     ) -> Result<String, ErrorData> {
         guarded_input("nothing was clicked", || {
             let button = request.button.unwrap_or_else(|| "left".to_string());
-            let target = pointer_target(request.window_id.as_deref(), request.x, request.y)?;
-            if let Some((x, y)) = target {
-                move_pointer_to(x, y)?;
+            let target = self.optional_screen_point(&request.place, request.x, request.y)?;
+            if let Some(pointed_at) = &target {
+                move_pointer_to(pointed_at.point.0, pointed_at.point.1)?;
             }
             input::click(&button, request.double.unwrap_or(false)).map_err(failed)?;
-            let place = target
-                .map(|(x, y)| format!(" at screen ({x}, {y})"))
-                .unwrap_or_default();
-            Ok(format!("clicked {button}{place}. {}", focus_report()))
+            Ok(format!(
+                "{}. {}",
+                describe_pointer_action(&format!("clicked {button}"), target),
+                focus_report()
+            ))
         })
     }
 
     #[tool(
-        description = "Turn the mouse wheel up, down, left or right by whole notches, like a real wheel, at the current pointer position or at x, y. With x and y, reports the screen point and the window under it."
+        description = "Turn the mouse wheel up, down, left or right by whole notches, like a real wheel, at the current pointer position, at screen x, y in logical pixels, inside a window (window_id) or in a screenshot's image (capture). With x and y, reports the screen point and the window under it."
     )]
     fn mouse_scroll(
         &self,
@@ -1757,36 +1893,26 @@ impl UmbrielServer {
             let turn =
                 input::WheelTurn::new(direction, request.amount.unwrap_or(DEFAULT_SCROLL_NOTCHES))
                     .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-            let target = pointer_target(request.window_id.as_deref(), request.x, request.y)?;
-            if let Some((x, y)) = target {
-                move_pointer_to(x, y)?;
+            let target = self.optional_screen_point(&request.place, request.x, request.y)?;
+            if let Some(pointed_at) = &target {
+                move_pointer_to(pointed_at.point.0, pointed_at.point.1)?;
             }
             input::scroll(turn).map_err(failed)?;
-            let under = match target {
-                Some((x, y)) => surface_at(x, y),
-                None => Ok(placement::Under::Nothing),
-            };
-            Ok(describe_scroll(turn, target, under))
+            Ok(describe_pointer_action(&wheel_turn_text(turn), target))
         })
     }
 
-    #[tool(description = "Press at one point, drag to another, and release.")]
+    #[tool(
+        description = "Press at one point, drag to another, and release. Points are screen coordinates in logical pixels, relative to a window (window_id), or pixels of a screenshot's image (capture). Reports both screen points and what is under each."
+    )]
     fn mouse_drag(
         &self,
         Parameters(request): Parameters<DragRequest>,
     ) -> Result<String, ErrorData> {
         guarded_input("nothing was dragged", || {
             let button = request.button.unwrap_or_else(|| "left".to_string());
-            let (from, to) = match &request.window_id {
-                Some(id) => (
-                    point_in_window(id, request.from_x, request.from_y)?,
-                    point_in_window(id, request.to_x, request.to_y)?,
-                ),
-                None => (
-                    (request.from_x, request.from_y),
-                    (request.to_x, request.to_y),
-                ),
-            };
+            let from = self.screen_point(&request.place, request.from_x, request.from_y)?;
+            let to = self.screen_point(&request.place, request.to_x, request.to_y)?;
             input::drag(from, to, &button).map_err(|error| {
                 failed(error.context(format!(
                     "could not drag from screen ({}, {}) to ({}, {})",
@@ -1794,11 +1920,8 @@ impl UmbrielServer {
                 )))
             })?;
             Ok(format!(
-                "dragged {button} from {},{} to {},{}. {}",
-                from.0,
-                from.1,
-                to.0,
-                to.1,
+                "{}. {}",
+                describe_drag(&button, PointedAt::at(from), PointedAt::at(to)),
                 focus_report()
             ))
         })
@@ -1835,7 +1958,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Capture the screen, one output, one window or one region as a downscaled image, with its capture time. Prefer window_id: it captures that window even on a hidden workspace, without switching to it, and leaves out the user's other windows. Use region to zoom in on a detail at full resolution. When the user asks for a screenshot without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset."
+        description = "Capture the screen, one output, one window or one region as a downscaled image, with its capture time. Prefer window_id: it captures that window even on a hidden workspace, without switching to it, and leaves out the user's other windows. Use region to zoom in on a detail at full resolution. When the user asks for a screenshot without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset. Returns a capture handle such as \"c7\": pass it as capture with x, y in this image's pixels to the mouse tools instead of converting coordinates; the last 20 are kept, and a handle is refused once what it shows has moved or its monitor changed. The image's pixels are not screen pixels: the result says how they map onto logical screen pixels, which every other tool uses."
     )]
     async fn screenshot(
         &self,
@@ -1849,6 +1972,7 @@ impl UmbrielServer {
         };
         let max_width = request.max_width.unwrap_or(screen::DEFAULT_MAX_WIDTH);
         let (shot, notes) = self.watcher.capture(&area, max_width).map_err(failed)?;
+        let remembered = self.remember_capture(&area, &shot);
         let saved_to = saved_where(request.save_to.as_deref(), &shot)?;
         let result = CallToolResult::success(vec![
             ContentBlock::image(
@@ -1857,7 +1981,7 @@ impl UmbrielServer {
             ),
             ContentBlock::text(format!(
                 "{}{}",
-                capture_description(&shot, &notes),
+                capture_description(&shot, &notes, &remembered),
                 saved_note(saved_to.as_deref())
             )),
         ]);
@@ -1865,13 +1989,13 @@ impl UmbrielServer {
             &block,
             with_facts(
                 result,
-                capture_facts(&area, &shot, &notes, saved_to.as_deref()),
+                capture_facts(&area, &shot, &notes, saved_to.as_deref(), &remembered),
             ),
         ))
     }
 
     #[tool(
-        description = "Capture the screen, one output, one window or one region and return the text found in it by OCR. A window_id reads that window even on a hidden workspace, without switching to it. When the user asks for this without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset."
+        description = "Capture the screen, one output, one window or one region and return the text found in it by OCR. A window_id reads that window even on a hidden workspace, without switching to it. When the user asks for this without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset. Returns a capture handle for the mouse tools, like screenshot. The result says how image pixels map onto logical screen pixels."
     )]
     async fn screenshot_with_ocr(
         &self,
@@ -1886,6 +2010,7 @@ impl UmbrielServer {
         let max_width = request.max_width.unwrap_or(screen::DEFAULT_MAX_WIDTH);
         let (shot, notes) = self.watcher.capture(&area, max_width).map_err(failed)?;
         let recognised = screen::read_text(&shot.native_png).map_err(failed)?;
+        let remembered = self.remember_capture(&area, &shot);
         let saved_to = saved_where(request.save_to.as_deref(), &shot)?;
         let result = CallToolResult::success(vec![
             ContentBlock::image(
@@ -1894,17 +2019,17 @@ impl UmbrielServer {
             ),
             ContentBlock::text(format!(
                 "{}{}\n\nOCR text:\n{recognised}",
-                capture_description(&shot, &notes),
+                capture_description(&shot, &notes, &remembered),
                 saved_note(saved_to.as_deref())
             )),
         ]);
-        let mut facts = capture_facts(&area, &shot, &notes, saved_to.as_deref());
+        let mut facts = capture_facts(&area, &shot, &notes, saved_to.as_deref(), &remembered);
         facts["text"] = serde_json::json!(recognised);
         Ok(noted_result(&block, with_facts(result, facts)))
     }
 
     #[tool(
-        description = "Find text on screen and report absolute screen coordinates for each match. Pass window_id or region to search only there, which is faster and avoids matches elsewhere; \"no match\" comes back quickly instead of waiting. Icon-only buttons such as a close cross have no text to find."
+        description = "Find text on screen and report absolute screen coordinates for each match. Pass window_id or region to search only there, which is faster and avoids matches elsewhere; \"no match\" comes back quickly instead of waiting. Icon-only buttons such as a close cross have no text to find. Coordinates are logical screen pixels."
     )]
     fn find_text_on_screen(
         &self,
@@ -1932,7 +2057,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Find text on screen and left-click its first match, then report which window has focus. Pass window_id or region to search only there; the window must be on screen."
+        description = "Find text on screen and left-click its first match, then report which window has focus. Pass window_id or region to search only there; the window must be on screen. Coordinates are logical screen pixels."
     )]
     fn click_text(
         &self,
@@ -1977,7 +2102,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Wait until text appears on screen, for example after a click or a page load, instead of sleeping and re-capturing. Returns the matches with screen coordinates, or \"no match\" at the timeout (default 10 s, at most 30 s). Pass window_id or region to watch only there."
+        description = "Wait until text appears on screen, for example after a click or a page load, instead of sleeping and re-capturing. Returns the matches with screen coordinates, or \"no match\" at the timeout (default 10 s, at most 30 s). Pass window_id or region to watch only there. Coordinates are logical screen pixels."
     )]
     async fn wait_for_text(
         &self,
@@ -2047,7 +2172,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Wait until the screen changes and then settles, for example after a click, a key press or a reload, and return the settled picture. It compares with your previous capture of the same window, monitor or region, so capture it before acting; that tells \"nothing happened\" apart from \"not updated yet\". Timeout default 10 s, at most 30 s."
+        description = "Wait until the screen changes and then settles, for example after a click, a key press or a reload, and return the settled picture. It compares with your previous capture of the same window, monitor or region, so capture it before acting; that tells \"nothing happened\" apart from \"not updated yet\". Timeout default 10 s, at most 30 s. The settled picture comes with a capture handle for the mouse tools, like screenshot. Positions are logical screen pixels."
     )]
     async fn wait_for_change(
         &self,
@@ -2137,7 +2262,8 @@ impl UmbrielServer {
                 ));
             }
         };
-        let mut facts = capture_facts(&area, &shot, &notes, None);
+        let remembered = self.remember_capture(&area, &shot);
+        let mut facts = capture_facts(&area, &shot, &notes, None, &remembered);
         facts["change"] = change;
         Ok(noted_result(
             &block,
@@ -2149,7 +2275,7 @@ impl UmbrielServer {
                     ),
                     ContentBlock::text(format!(
                         "{summary}\n{}",
-                        capture_description(&shot, &notes)
+                        capture_description(&shot, &notes, &remembered)
                     )),
                 ]),
                 facts,
@@ -2455,7 +2581,7 @@ impl UmbrielServer {
 
 #[tool_handler(
     name = "umbriel-mcp",
-    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come straight from Umbriel's IPC socket; use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus, and to mouse_click to click at coordinates inside that window. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
+    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come straight from Umbriel's IPC socket; use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus. To click something you saw in a screenshot, pass the capture handle it returned with x, y in the image's own pixels; every other coordinate is in logical screen pixels. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
 )]
 impl ServerHandler for UmbrielServer {
     async fn call_tool(
@@ -2569,16 +2695,14 @@ mod tests {
     use crate::register::SERVER_SUMMARY;
     use rmcp::ServerHandler;
 
-    fn three_down() -> crate::input::WheelTurn {
-        crate::input::WheelTurn::new(crate::input::ScrollDirection::Down, 3).unwrap()
-    }
-
     #[test]
     fn a_scroll_at_a_point_names_the_surface_under_it() {
-        let report = super::describe_scroll(
-            three_down(),
-            Some((10, 20)),
-            Ok(Under::Surface("window a (kitty, \"a\")".to_owned())),
+        let report = super::describe_pointer_action(
+            "scrolled down 3 notches",
+            Some(super::PointedAt {
+                point: (10, 20),
+                under: Ok(Under::Surface("window a (kitty, \"a\")".to_owned())),
+            }),
         );
 
         assert_eq!(
@@ -2589,13 +2713,15 @@ mod tests {
 
     #[test]
     fn a_scroll_over_overlapping_windows_says_it_cannot_tell_which_is_on_top() {
-        let report = super::describe_scroll(
-            three_down(),
-            Some((10, 20)),
-            Ok(Under::Several(vec![
-                "window a".to_owned(),
-                "window b".to_owned(),
-            ])),
+        let report = super::describe_pointer_action(
+            "scrolled down 3 notches",
+            Some(super::PointedAt {
+                point: (10, 20),
+                under: Ok(Under::Several(vec![
+                    "window a".to_owned(),
+                    "window b".to_owned(),
+                ])),
+            }),
         );
 
         assert!(
@@ -2607,10 +2733,12 @@ mod tests {
 
     #[test]
     fn a_scroll_whose_surroundings_could_not_be_read_says_so_instead_of_naming_nothing() {
-        let report = super::describe_scroll(
-            three_down(),
-            Some((10, 20)),
-            Err("cannot reach umbriel".to_owned()),
+        let report = super::describe_pointer_action(
+            "scrolled down 3 notches",
+            Some(super::PointedAt {
+                point: (10, 20),
+                under: Err("cannot reach umbriel".to_owned()),
+            }),
         );
 
         assert!(!report.contains("no window"), "{report}");
@@ -2622,13 +2750,53 @@ mod tests {
 
     #[test]
     fn a_scroll_where_the_pointer_is_explains_why_no_window_is_named() {
-        let report = super::describe_scroll(three_down(), None, Ok(Under::Nothing));
+        let report = super::describe_pointer_action("scrolled down 3 notches", None);
 
         assert!(
             report.starts_with("scrolled down 3 notches where the pointer is"),
             "{report}"
         );
         assert!(report.contains("pass x and y"), "{report}");
+    }
+
+    #[test]
+    fn a_click_or_move_at_a_point_names_the_surface_under_it_too() {
+        let editor = || Ok(Under::Surface("window a (kitty, \"a\")".to_owned()));
+
+        assert_eq!(
+            super::describe_pointer_action(
+                "clicked left",
+                Some(super::PointedAt {
+                    point: (10, 20),
+                    under: editor()
+                })
+            ),
+            "clicked left at screen (10, 20), over window a (kitty, \"a\")"
+        );
+        assert!(
+            super::describe_pointer_action("clicked left", None)
+                .starts_with("clicked left where the pointer is")
+        );
+    }
+
+    #[test]
+    fn a_drag_names_the_surfaces_under_both_ends() {
+        let report = super::describe_drag(
+            "left",
+            super::PointedAt {
+                point: (10, 20),
+                under: Ok(Under::Surface("window a".to_owned())),
+            },
+            super::PointedAt {
+                point: (300, 40),
+                under: Ok(Under::Nothing),
+            },
+        );
+
+        assert_eq!(
+            report,
+            "dragged left from screen (10, 20), over window a, to screen (300, 40), over no window"
+        );
     }
 
     #[test]
