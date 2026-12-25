@@ -19,10 +19,6 @@ impl Seen {
         Seen::read_with(crate::ipc::query)
     }
 
-    fn followed() -> Seen {
-        Seen::read_with(crate::ipc::listing)
-    }
-
     fn read_with(source: impl Fn(&str) -> anyhow::Result<Value>) -> Seen {
         let listed = |command: &str| {
             source(command)
@@ -70,7 +66,7 @@ impl Seen {
 pub fn wait_until(longest: Duration, settled: impl Fn(&Seen) -> bool) -> (bool, Seen) {
     let deadline = std::time::Instant::now() + longest;
     loop {
-        let seen = Seen::followed();
+        let seen = Seen::asked();
         if settled(&seen) {
             return (true, seen);
         }

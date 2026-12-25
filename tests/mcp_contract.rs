@@ -1475,7 +1475,7 @@ fn declining_or_unticking_in_the_dialog_writes_nothing() {
         let response = server.call_tool("set_option", json!({"key":"layout.gap","value":20}));
 
         assert!(
-            text_content(&response).contains("did not approve"),
+            error_message(&response).contains("did not approve"),
             "{reply}: {response}"
         );
         assert_eq!(current_config(&home), KEYBIND_CONFIG, "{reply}");
@@ -1843,7 +1843,7 @@ fn declining_the_choice_captures_nothing() {
     );
 
     assert!(
-        text_content(&response).contains("nothing was captured"),
+        error_message(&response).contains("nothing was captured"),
         "{response}"
     );
     assert!(desktop.grim_arguments().is_empty());
@@ -3756,7 +3756,7 @@ fn a_declined_program_is_not_started() {
         let response = server.call_tool("run_action", json!({"action": "spawn foot"}));
 
         assert!(
-            text_content(&response).contains("not started"),
+            error_message(&response).contains("not started"),
             "{reply}: {response}"
         );
         assert!(compositor_actions(&fake).is_empty(), "{reply}");
@@ -3932,6 +3932,7 @@ fn a_locked_session_refuses_captures_waits_and_input_naming_the_lock() {
     for (tool, arguments, nothing_done) in [
         ("screenshot", json!({}), "nothing was captured"),
         ("screenshot_with_ocr", json!({}), "nothing was captured"),
+        ("start_recording", json!({}), "nothing was recorded"),
         (
             "find_text_on_screen",
             json!({"target": "Save"}),
@@ -4344,4 +4345,44 @@ fn click_text_and_wait_for_text_name_the_closest_text_when_they_miss() {
         waited["result"]["structuredContent"]["closest"][0]["text"], "Settings",
         "{waited}"
     );
+}
+
+fn start_on_seat_with_overview_open() -> (FakeUmbriel, McpProcess, std::path::PathBuf) {
+    let mut replies = desktop_with_scrolling_and_overlays(json!([]));
+    replies.insert(
+        "subscribe".to_owned(),
+        json!({"event": "overview", "data": {"open": true}}),
+    );
+    start_on_seat(replies, "echo 'b false'")
+}
+
+#[test]
+fn a_click_on_a_window_while_the_overview_is_open_is_refused_naming_the_overview() {
+    let (_fake, mut server, _record) = start_on_seat_with_overview_open();
+
+    let message = error_message(&server.call_tool(
+        "mouse_click",
+        json!({"window_id": "editor", "x": 100, "y": 100}),
+    ));
+
+    assert!(
+        message.contains("the workspace overview is open"),
+        "{message}"
+    );
+    assert!(message.contains("toggle_overview"), "{message}");
+}
+
+#[test]
+fn a_wait_that_ends_on_a_locked_session_is_an_error_naming_the_lock() {
+    let counter = support::scratch_directory("lock-count").join("calls");
+    let busctl = format!(
+        "n=$(( $(cat '{0}' 2>/dev/null || echo 0) + 1 )); echo \"$n\" > '{0}'; \
+         if [ \"$n\" -le 1 ]; then echo 'b false'; else echo 'b true'; fi",
+        counter.display()
+    );
+    let (_fake, mut server, _record) = start_on_seat(one_visible_and_one_hidden_window(), &busctl);
+
+    let message = error_message(&server.call_tool("wait_for_change", json!({"timeout_ms": 600})));
+
+    assert!(message.contains("the session locked"), "{message}");
 }

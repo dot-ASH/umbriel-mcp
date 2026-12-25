@@ -285,11 +285,52 @@ fn a_raw_switch_to_the_shown_workspace_is_still_sent() {
 }
 
 #[test]
-fn a_raw_action_naming_a_workspace_umbriel_mcp_cannot_resolve_falls_back_to_what_changed() {
+fn an_action_is_checked_against_umbriel_itself_when_the_event_stream_has_gone_quiet() {
+    let fake = desktop();
+    fake.set_event_stream(EventStream::Streaming);
+    fake.when_action_without_events(
+        "window-move-to-workspace",
+        vec![("windows", json!({"ok": [window("DP-1:9", false)]}))],
+    );
+    let mut server = McpProcess::start(&fake.path);
+    fake.wait_for_subscribe_requests(1, std::time::Duration::from_secs(3));
+
+    let text = server.call_text("move_window_to_workspace", json!({"workspace": "4"}));
+
+    assert!(text.starts_with("moved:"), "{text}");
+}
+
+#[test]
+fn a_raw_action_does_not_count_a_changed_window_title_as_an_effect() {
+    let fake = desktop();
+    let mut retitled = window("DP-1:2", false);
+    retitled["title"] = json!("shell: 12:01");
+    fake.when_action(
+        "workspace-toggle-show-desktop",
+        vec![("windows", json!({"ok": [retitled]}))],
+    );
+    let mut server = McpProcess::start(&fake.path);
+
+    let text = server.call_text(
+        "run_action",
+        json!({"action": "workspace-toggle-show-desktop"}),
+    );
+
+    assert!(text.contains("nothing visible changed"), "{text}");
+}
+
+#[test]
+fn a_raw_action_naming_a_workspace_that_does_not_exist_is_refused_before_sending() {
     let fake = desktop();
     let mut server = McpProcess::start(&fake.path);
 
-    let text = server.call_text("run_action", json!({"action": "workspace-switch next"}));
+    let message = error_message(
+        &server.call_tool("run_action", json!({"action": "workspace-switch nowhere"})),
+    );
 
-    assert!(text.starts_with("sent workspace-switch next:"), "{text}");
+    assert!(
+        message.contains("no workspace matches \"nowhere\""),
+        "{message}"
+    );
+    assert!(sent_actions(&fake).is_empty());
 }

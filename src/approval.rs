@@ -174,12 +174,14 @@ pub async fn ask_then_commit(
         | Err(ElicitationError::UserDeclined)
         | Err(ElicitationError::UserCancelled)
         | Err(ElicitationError::NoContent) => {
-            Ok(not_written("The user did not approve the change"))
+            Err(anyhow!(not_written("The user did not approve the change")))
         }
-        Err(ElicitationError::Service(ServiceError::Timeout { .. })) => Ok(not_written(&format!(
-            "The user did not answer within {} minutes",
-            APPROVAL_WINDOW.as_secs() / 60
-        ))),
+        Err(ElicitationError::Service(ServiceError::Timeout { .. })) => {
+            Err(anyhow!(not_written(&format!(
+                "The user did not answer within {} minutes",
+                APPROVAL_WINDOW.as_secs() / 60
+            ))))
+        }
         Err(ElicitationError::CapabilityNotSupported) => Ok(hold_for_confirmation(pending, change)),
         Err(error) => Err(anyhow!(
             "could not ask the user to approve the change ({error}); nothing was written"
@@ -264,7 +266,7 @@ impl PendingLaunches {
 
 pub enum LaunchDecision {
     Start { asked: bool },
-    NotStarted(String),
+    HeldForConfirmation(String),
 }
 
 pub async fn ask_before_launching(
@@ -278,7 +280,7 @@ pub async fn ask_before_launching(
     }
     let hold = || {
         let code = pending.hold(launch);
-        LaunchDecision::NotStarted(format!(
+        LaunchDecision::HeldForConfirmation(format!(
             "Nothing was started yet. This client cannot ask the user directly, so ask them now \
              whether to start this program:\n\n  {program}\n\nOnly after they agree, call \
              confirm_launch with confirmation \"{code}\". If, and only if, the user explicitly \
@@ -298,11 +300,7 @@ pub async fn ask_before_launching(
         "umbriel-mcp wants to start a program on your desktop:\n\n  {program}\n\nStart it? You \
          can also allow starting programs for the rest of this session."
     );
-    let not_started = |reason: &str| {
-        Ok(LaunchDecision::NotStarted(format!(
-            "{reason}, so {program:?} was not started."
-        )))
-    };
+    let not_started = |reason: &str| Err(anyhow!("{reason}, so {program:?} was not started."));
     match peer
         .elicit_with_timeout::<LaunchApproval>(question, Some(APPROVAL_WINDOW))
         .await

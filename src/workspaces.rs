@@ -108,7 +108,18 @@ pub fn matching<'a>(
             _ => Ok(vec![exact]),
         };
     }
-    let found = if let Some((named_output, position)) = wanted
+    let quoted_name = wanted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|name| !name.is_empty());
+    let found = if let Some(name) = quoted_name {
+        on_output(
+            all.iter()
+                .filter(|workspace| workspace.name.eq_ignore_ascii_case(name))
+                .collect(),
+            output,
+        )
+    } else if let Some((named_output, position)) = wanted
         .rsplit_once(':')
         .and_then(|(name, position)| Some((name, position.parse::<u64>().ok()?)))
         .filter(|(name, _)| all.iter().any(|workspace| workspace.output == *name))
@@ -335,5 +346,16 @@ mod tests {
             ids(matching("DP-1:1", None, &shuffled).unwrap()),
             ["DP-1:2"]
         );
+    }
+
+    #[test]
+    fn a_quoted_selector_is_looked_up_only_by_name_as_umbriel_does() {
+        let renamed = vec![
+            workspace("DP-1:2", "4", 1, "DP-1", true),
+            workspace("DP-1:9", "web", 4, "DP-1", false),
+        ];
+
+        assert_eq!(ids(matching("\"4\"", None, &renamed).unwrap()), ["DP-1:2"]);
+        assert_eq!(ids(matching("4", None, &renamed).unwrap()), ["DP-1:9"]);
     }
 }

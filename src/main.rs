@@ -182,6 +182,13 @@ fn refuse_unreachable_point(
     y: i64,
 ) -> Result<(), ErrorData> {
     let refusal = |reason: String| Err(ErrorData::invalid_params(reason, None));
+    if seat::overview_is_open() {
+        return refusal(format!(
+            "the workspace overview is open and is drawn over every window, so a pointer action \
+             meant for window {window_id} would land on the overview; close it with \
+             toggle_overview first"
+        ));
+    }
     if !placement.shown_on_screen {
         return refusal(format!(
             "window {window_id} is not on screen, so the pointer would land on whatever is shown \
@@ -407,6 +414,26 @@ fn chosen_or_focused_window(
         })
 }
 
+fn refuse_an_unresolvable_workspace(action: &str) -> Result<(), ErrorData> {
+    let Some(words) = actions::words_for_command_line(action)
+        .ok()
+        .and_then(|words| actions::ActionWords::read(&words))
+    else {
+        return Ok(());
+    };
+    let Some(selector) = words
+        .argument
+        .as_deref()
+        .filter(|_| actions::selects_a_workspace(&words.name))
+    else {
+        return Ok(());
+    };
+    let known = workspaces_now(ipc::query)?;
+    workspaces::the_one(selector, words.output.as_deref(), &known)
+        .map(|_| ())
+        .map_err(|reason| ErrorData::invalid_params(format!("{reason}; nothing was sent"), None))
+}
+
 fn raw_expectation(action: &str) -> Option<checks::Expectation> {
     let words = actions::ActionWords::read(&actions::words_for_command_line(action).ok()?)?;
     let workspace = || {
@@ -458,7 +485,19 @@ fn raw_expectation(action: &str) -> Option<checks::Expectation> {
 
 fn what_changed(before: &checks::Seen, after: &checks::Seen) -> Vec<&'static str> {
     let mut changed = Vec::new();
-    if before.windows != after.windows {
+    let without_titles = |windows: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        windows
+            .iter()
+            .cloned()
+            .map(|mut window| {
+                if let Some(fields) = window.as_object_mut() {
+                    fields.remove("title");
+                }
+                window
+            })
+            .collect()
+    };
+    if without_titles(&before.windows) != without_titles(&after.windows) {
         changed.push("windows");
     }
     if before.workspaces != after.workspaces {
@@ -893,6 +932,18 @@ fn guarded_input(
 ) -> Result<String, ErrorData> {
     let block = input_block_unless_locked(nothing_done)?;
     noted(&block, send_input())
+}
+
+fn still_unlocked_after_waiting() -> Result<seat::InputBlock, ErrorData> {
+    let block = seat::input_block_now();
+    if block.locked {
+        return Err(ErrorData::invalid_request(
+            "the session locked during the wait, so the screen shows the lock screen and \
+             what was seen is not the desktop; ask the user to unlock it, then wait again",
+            None,
+        ));
+    }
+    Ok(block)
 }
 
 fn in_the_way(block: &seat::InputBlock) -> Option<String> {
@@ -1368,7 +1419,9 @@ impl UmbrielServer {
                     seconds,
                 })
             }
-            approval::CaptureAnswer::NotChosen(message) => Ok(Chosen::Nothing(message)),
+            approval::CaptureAnswer::NotChosen(message) => {
+                Err(ErrorData::invalid_request(message, None))
+            }
             approval::CaptureAnswer::NoDialog => {
                 let length_question = if ask_length {
                     format!(
@@ -1458,7 +1511,7 @@ impl UmbrielServer {
                 };
                 Ok(format!("Started {:?}{how}.", launch.program()))
             }
-            approval::LaunchDecision::NotStarted(message) => Ok(message),
+            approval::LaunchDecision::HeldForConfirmation(message) => Ok(message),
         }
     }
 
@@ -1852,6 +1905,7 @@ impl UmbrielServer {
                 .launch_after_asking(&peer, approval::Launch::Action(request.action))
                 .await;
         }
+        refuse_an_unresolvable_workspace(&request.action)?;
         if let Some(expectation) = raw_expectation(&request.action) {
             return sent_and_checked(expectation, || {
                 ipc::perform_text(&request.action).map_err(failed)
@@ -2160,11 +2214,12 @@ impl UmbrielServer {
                 let placement = ipc::window_placement(id).map_err(failed)?;
                 refuse_unreachable_point(id, &placement, x, y)?;
             }
+            let pointed_at = PointedAt::at((x as i32, y as i32));
             move_pointer_to(x as i32, y as i32)?;
             input::click("left", false).map_err(failed)?;
             Ok(format!(
-                "clicked {:?} at ({x}, {y}). {}",
-                best.text,
+                "{}. {}",
+                describe_pointer_action(&format!("clicked {:?}", best.text), Some(pointed_at)),
                 focus_report()
             ))
         })
@@ -2177,7 +2232,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<TextWaitRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let block = input_block_unless_locked("nothing was watched")?;
+        input_block_unless_locked("nothing was watched")?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let timeout = watching::bounded(
             request.timeout_ms,
@@ -2193,6 +2248,7 @@ impl UmbrielServer {
         .await
         .map_err(|cause| failed(cause.into()))?
         .map_err(failed)?;
+        let block = still_unlocked_after_waiting()?;
         let (text, facts) = match outcome {
             watching::TextWait::Found {
                 matches,
@@ -2250,7 +2306,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ChangeWaitRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let block = input_block_unless_locked("nothing was watched")?;
+        input_block_unless_locked("nothing was watched")?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let timeout = watching::bounded(
             request.timeout_ms,
@@ -2270,6 +2326,7 @@ impl UmbrielServer {
         .await
         .map_err(|cause| failed(cause.into()))?
         .map_err(failed)?;
+        let block = still_unlocked_after_waiting()?;
         let (shot, notes, summary, change) = match outcome {
             watching::ChangeWait::Settled {
                 shot,
@@ -2565,6 +2622,7 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<RecordingRequest>,
     ) -> Result<String, ErrorData> {
+        let block = input_block_unless_locked("nothing was recorded")?;
         let longest = capture_target::LONGEST_RECORDING_SECONDS;
         if let Some(seconds) = request.duration_seconds
             && !(1..=longest).contains(&seconds)
@@ -2616,12 +2674,15 @@ impl UmbrielServer {
         } else {
             " without audio"
         };
-        Ok(format!(
-            "Recording {description}{audio_note} to {}. It stops by itself after {}; call \
-             stop_recording to stop sooner.",
-            started.file.display(),
-            capture_target::human_duration(seconds)
-        ))
+        noted(
+            &block,
+            Ok(format!(
+                "Recording {description}{audio_note} to {}. It stops by itself after {}; call \
+                 stop_recording to stop sooner.",
+                started.file.display(),
+                capture_target::human_duration(seconds)
+            )),
+        )
     }
 
     #[tool(description = "Stop the current screen recording and report where the video was saved.")]
@@ -2653,7 +2714,7 @@ impl UmbrielServer {
 
 #[tool_handler(
     name = "umbriel-mcp",
-    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come straight from Umbriel's IPC socket; use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus. To click something you saw in a screenshot, pass the capture handle it returned with x, y in the image's own pixels; every other coordinate is in logical screen pixels. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
+    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come from Umbriel's IPC socket and its event stream. Actions check their effect and say what changed; a result marked as an error means nothing changed or the action was refused, and says what is true instead. Use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus. To click something you saw in a screenshot, pass the capture handle it returned with x, y in the image's own pixels; every other coordinate is in logical screen pixels. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
 )]
 impl ServerHandler for UmbrielServer {
     async fn call_tool(

@@ -332,6 +332,17 @@ capture sessions or the surface under the pointer, and the tool says so.
 `kill_window`, `move_window_to_workspace`, `toggle_fullscreen`, `toggle_floating`,
 `resize_window`, `set_workspace_layout`, `toggle_overview`, `launch_app`, `run_action`
 
+Each action checks its effect in Umbriel's state before answering: up to 1 second, or 3 for
+`close_window` and `kill_window`. The result says what changed, such as `moved: window a
+(kitty, "shell") is now on DP-1:4 (id DP-1:9)`. An action that had no effect is an error stating
+the actual state, such as `unchanged: window a (kitty, "shell") is still on DP-1:2 after 1 s`.
+A close that makes the app ask something returns `still open: <app> is asking "<title>"` with
+the dialog's window id. Asking for a state that already holds sends nothing.
+
+Every refusal, failure or "no effect" comes back as a tool result marked `isError`, with one
+sentence saying what is true and what to do next, including when the user declines a launch or a
+change. Only an unknown tool name is a protocol error.
+
 **Input** — `mouse_move`, `mouse_click`, `mouse_scroll`, `mouse_drag`, `type_text`,
 `key_press`. These drive your real mouse and keyboard, so they collide with you if you use the
 desktop at the same time; the server tells agents to ask before taking over. To keep input
@@ -462,7 +473,10 @@ waits for you.
 - `wait_for_text` waits until text appears. `wait_for_change` waits until a window, monitor or
   region differs from your previous capture of it and then stops changing, and returns the
   settled picture; if nothing changed, it says so. Both give up after 10 seconds by default
-  (30 at most), so an agent can wait for a page to load instead of guessing with sleeps.
+  (30 at most), so an agent can wait for a page to load instead of guessing with sleeps. A wait
+  that times out ends with "Why:": the session is locked, the window is minimized, hidden or
+  closed, something holds the keyboard or covers the screen, or nothing is in the way and the
+  content simply did not change. A wait during which the session locks is an error.
 
 `key_press` takes chords such as `ctrl+shift+Tab`, `super+q`, `F5` or `alt+Left`; an uppercase
 letter (`ctrl+A`) implies Shift. `type_text` accepts any Unicode text, with `\n` typed as Return
@@ -470,13 +484,19 @@ and `\t` as Tab.
 
 `run_action` accepts any action `list_actions` shows, written either way
 (`workspace-switch 2 --output DP-1` or `workspace-switch:2/DP-1`), so the compositor's full verb
-set stays reachable even where there is no dedicated tool.
+set stays reachable even where there is no dedicated tool. Actions with a dedicated tool are
+checked the same way, and a workspace that does not exist is refused before anything is sent.
+Any other action reports whether windows, workspaces or the overview changed within a second.
 
 ## Notes
 
-Workspaces in Umbriel belong to an output rather than to a global pool. Selectors take a
-position or a name and accept an optional `/output` suffix, which the `workspace` and
-`output` arguments build for you.
+Workspaces in Umbriel belong to an output rather than to a global pool. Every tool that takes a
+workspace accepts a position (`4`), a name, a quoted name (`"4"`), a monitor and position
+(`DP-1:4`) or Umbriel's workspace id, with an optional `output` to pick a monitor. Umbriel's
+workspace id is not always the position, so listings give both: `workspace` and
+`workspace_position` for windows, `id` and `position` for workspaces. An unknown workspace is
+refused with the ones that exist, and a name found on several monitors is refused with the
+choices.
 
 Screenshots are downscaled to 1024px wide by default and returned as JPEG alongside a
 coordinate-mapping note and a capture handle, so a click can be given in image pixels.
@@ -496,8 +516,9 @@ closest texts with their screen boxes, how alike they are, and OCR's confidence.
 
 Windows, workspaces, outputs and layers are followed through Umbriel's event stream while the
 server runs, so listing them needs no round trip to the compositor. An Umbriel without the
-event stream, or a stream that keeps dropping, is asked directly on every call instead;
-`umbriel-mcp doctor` says which one is in use.
+event stream, or a stream that keeps dropping, is asked directly on every call instead.
+`umbriel-mcp doctor` checks whether Umbriel offers the stream; it cannot see what an
+already-running server is using. Checking an action's effect always asks Umbriel directly.
 
 ## License
 

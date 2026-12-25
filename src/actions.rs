@@ -150,7 +150,16 @@ pub fn split_words(text: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
-const WORKSPACE_SELECTING_ACTIONS: &[&str] = &["workspace-switch", "window-move-to-workspace"];
+const WORKSPACE_SELECTING_ACTIONS: &[&str] = &[
+    "workspace-switch",
+    "window-move-to-workspace",
+    "window-move-to-workspace-silent",
+    "column-move-to-workspace",
+];
+
+pub fn selects_a_workspace(action_name: &str) -> bool {
+    WORKSPACE_SELECTING_ACTIONS.contains(&action_name)
+}
 
 fn legacy_form(text: &str) -> Option<(&str, &str)> {
     let first_word = text.split_whitespace().next()?;
@@ -419,5 +428,21 @@ mod tests {
         );
         assert_eq!(read("workspace-switch 4 --wrap"), None);
         assert_eq!(read("window-resize left 0.1"), None);
+    }
+
+    #[test]
+    fn every_workspace_action_takes_a_workspace_and_output_in_the_older_syntax() {
+        for name in [
+            "workspace-switch",
+            "window-move-to-workspace",
+            "window-move-to-workspace-silent",
+            "column-move-to-workspace",
+        ] {
+            assert_eq!(
+                words_for_command_line(&format!("{name}:4/DP-1")).unwrap(),
+                [name, "4", "--output", "DP-1"],
+                "{name}"
+            );
+        }
     }
 }

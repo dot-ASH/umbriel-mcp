@@ -157,6 +157,7 @@ impl FakeUmbriel {
             protocol: Protocol::NameColonArgument,
             event_stream: EventStream::Absent,
             effects: HashMap::new(),
+            silent_effects: HashMap::new(),
         }));
         let worker_state = Arc::clone(&state);
         let worker = thread::spawn(move || {
@@ -194,6 +195,20 @@ impl FakeUmbriel {
                 .map(|(command, reply)| (command.to_owned(), reply))
                 .collect(),
         );
+    }
+
+    pub fn when_action_without_events(&self, action: &str, replies_after: Vec<(&str, Value)>) {
+        self.state
+            .lock()
+            .expect("fake state lock")
+            .silent_effects
+            .insert(
+                action.to_owned(),
+                replies_after
+                    .into_iter()
+                    .map(|(command, reply)| (command.to_owned(), reply))
+                    .collect(),
+            );
     }
 
     pub fn set_event_stream(&self, event_stream: EventStream) {
@@ -301,6 +316,7 @@ struct FakeState {
     protocol: Protocol,
     event_stream: EventStream,
     effects: HashMap<String, Vec<(String, Value)>>,
+    silent_effects: HashMap<String, Vec<(String, Value)>>,
 }
 
 impl FakeState {
@@ -445,6 +461,14 @@ fn handle_fake_request(
             .map(str::to_owned),
         _ => None,
     };
+    if let Some(silent) = action_name
+        .as_ref()
+        .and_then(|name| state.silent_effects.get(name).cloned())
+    {
+        for (family, reply) in silent {
+            state.replies.insert(family, reply);
+        }
+    }
     if let Some(effects) = action_name.and_then(|name| state.effects.get(&name).cloned()) {
         for (family, reply) in effects {
             if let Some(data) = reply.get("ok") {
