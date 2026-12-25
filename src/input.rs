@@ -267,8 +267,11 @@ fn locked_pointer() -> Result<std::sync::MutexGuard<'static, WaylandPointer>> {
         .map_err(|_| anyhow!("Wayland pointer lock was poisoned"))
 }
 
-pub fn move_pointer(x: i32, y: i32) -> Result<()> {
-    let motion = absolute_motion(&Desktop::fresh(), x, y)?;
+pub fn ensure_known_button(button: &str) -> Result<()> {
+    pointer_button_code(button).map(|_| ())
+}
+
+pub fn move_pointer(motion: PointerMotion) -> Result<()> {
     locked_pointer()?.move_to(motion)
 }
 
@@ -290,11 +293,8 @@ pub fn scroll(turn: WheelTurn) -> Result<()> {
     locked_pointer()?.scroll(turn)
 }
 
-pub fn drag(from: (i32, i32), to: (i32, i32), button: &str) -> Result<()> {
+pub fn drag(start: PointerMotion, end: PointerMotion, button: &str) -> Result<()> {
     pointer_button_code(button)?;
-    let desktop = Desktop::fresh();
-    let start = absolute_motion(&desktop, from.0, from.1)?;
-    let end = absolute_motion(&desktop, to.0, to.1)?;
     let pointer = locked_pointer()?;
     pointer.move_to(start)?;
     pointer.button(button, wl_pointer::ButtonState::Pressed)?;

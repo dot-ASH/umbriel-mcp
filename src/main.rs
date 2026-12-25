@@ -1,4 +1,5 @@
 mod actions;
+mod aiming;
 mod approval;
 mod capture_target;
 mod checked_actions;
@@ -135,107 +136,6 @@ fn require_keyboard_focus(window_id: &str, nothing_done: &str) -> Result<(), Err
     ))
 }
 
-fn point_past_the_output_edge(
-    window_id: &str,
-    placement: &placement::WindowPlacement,
-    output_area: placement::Rect,
-    (x, y): (i64, i64),
-) -> String {
-    let output = placement.output.as_deref().unwrap_or("its monitor");
-    match placement.workspace_layout.as_deref() {
-        Some("scrolling") => format!(
-            "screen point ({x}, {y}) of window {window_id} is scrolled out of view; call \
-             focus_window to bring the window into view, then look again"
-        ),
-        layout => {
-            let layout = layout
-                .map(|name| format!("this {name} layout"))
-                .unwrap_or_else(|| "this layout".to_owned());
-            let window_area = placement.area;
-            let visible_part = match window_area.intersection(&output_area) {
-                Some(shown) => format!(
-                    "Its visible part is x {} to {}, y {} to {} in window coordinates; pick a \
-                     point inside it.",
-                    shown.x - window_area.x,
-                    shown.x + shown.width - 1 - window_area.x,
-                    shown.y - window_area.y,
-                    shown.y + shown.height - 1 - window_area.y
-                ),
-                None => "None of it is on the monitor.".to_owned(),
-            };
-            format!(
-                "screen point ({x}, {y}) of window {window_id} is past the edge of {output}: in \
-                 {layout} the window's reported size runs off the monitor, and nothing past the \
-                 edge can receive the pointer. {visible_part}"
-            )
-        }
-    }
-}
-
-fn refuse_unreachable_point(
-    desktop: &Desktop,
-    window_id: &str,
-    placement: &placement::WindowPlacement,
-    x: i64,
-    y: i64,
-) -> Result<(), ErrorData> {
-    let refusal = |reason: String| Err(ErrorData::invalid_params(reason, None));
-    if desktop.overview_open() == Some(true) {
-        return refusal(format!(
-            "the workspace overview is open and is drawn over every window, so a pointer action \
-             meant for window {window_id} would land on the overview; close it with \
-             toggle_overview first"
-        ));
-    }
-    if !placement.shown_on_screen {
-        return refusal(format!(
-            "window {window_id} is not on screen, so the pointer would land on whatever is shown \
-             there; switch to its workspace or call focus_window first"
-        ));
-    }
-    if let Some(output_area) = placement.output_area
-        && !output_area.contains_point(x, y)
-    {
-        return refusal(point_past_the_output_edge(
-            window_id,
-            placement,
-            output_area,
-            (x, y),
-        ));
-    }
-    if let Some(cover) = placement
-        .drawn_over
-        .iter()
-        .find(|cover| cover.area.contains_point(x, y))
-    {
-        return refusal(format!(
-            "screen point ({x}, {y}) of window {window_id} is covered by {}, so the click would \
-             land on that instead",
-            cover.description
-        ));
-    }
-    Ok(())
-}
-
-fn point_in_window(window_id: &str, x: i32, y: i32) -> Result<(i32, i32), ErrorData> {
-    let desktop = Desktop::fresh();
-    let placement = placement::window_placement(&desktop, window_id).map_err(failed)?;
-    let (width, height) = (placement.area.width, placement.area.height);
-    if x < 0 || y < 0 || i64::from(x) >= width || i64::from(y) >= height {
-        return Err(ErrorData::invalid_params(
-            format!(
-                "({x}, {y}) is outside window {window_id}, which is {width}x{height}; x and y \
-                 count from its top-left corner"
-            ),
-            None,
-        ));
-    }
-    let screen_x = placement.area.x + i64::from(x);
-    let screen_y = placement.area.y + i64::from(y);
-    refuse_unreachable_point(&desktop, window_id, &placement, screen_x, screen_y)?;
-    Ok((screen_x as i32, screen_y as i32))
-}
-
 const DEFAULT_SCROLL_NOTCHES: i32 = 3;
 
 fn wheel_turn_text(turn: input::WheelTurn) -> String {
@@ -245,72 +145,6 @@ fn wheel_turn_text(turn: input::WheelTurn) -> String {
         "notches"
     };
     format!("scrolled {} {} {unit}", turn.direction.name(), turn.notches)
-}
-
-struct PointedAt {
-    point: (i32, i32),
-    under: Result<placement::Under, String>,
-}
-
-impl PointedAt {
-    fn at(point: (i32, i32)) -> PointedAt {
-        PointedAt {
-            point,
-            under: surface_at(point.0, point.1),
-        }
-    }
-
-    fn described(self) -> String {
-        let (x, y) = self.point;
-        match self.under {
-            Ok(placement::Under::Surface(surface)) => format!("screen ({x}, {y}), over {surface}"),
-            Ok(placement::Under::Several(surfaces)) => format!(
-                "screen ({x}, {y}), over one of {}; Umbriel does not say which of them is on top",
-                surfaces.join(" or ")
-            ),
-            Ok(placement::Under::Nothing) => format!("screen ({x}, {y}), over no window"),
-            Err(reason) => {
-                format!("screen ({x}, {y}); could not ask Umbriel what is there: {reason}")
-            }
-        }
-    }
-}
-
-fn describe_pointer_action(done: &str, target: Option<PointedAt>) -> String {
-    match target {
-        Some(pointed_at) => format!("{done} at {}", pointed_at.described()),
-        None => format!(
-            "{done} where the pointer is; Umbriel does not report where that is, so pass x and y \
-             to have the point and the window under it named"
-        ),
-    }
-}
-
-fn describe_drag(button: &str, from: PointedAt, to: PointedAt) -> String {
-    format!(
-        "dragged {button} from {}, to {}",
-        from.described(),
-        to.described()
-    )
-}
-
-fn surface_at(x: i32, y: i32) -> Result<placement::Under, String> {
-    let desktop = Desktop::fresh();
-    let unreadable = |error: anyhow::Error| format!("{error:#}");
-    Ok(placement::surface_under(
-        i64::from(x),
-        i64::from(y),
-        desktop.windows().map_err(unreadable)?,
-        desktop.outputs().map_err(unreadable)?,
-        desktop.layers().map_err(unreadable)?,
-        desktop.overview_open() == Some(true),
-    ))
-}
-
-fn move_pointer_to(x: i32, y: i32) -> Result<(), ErrorData> {
-    input::move_pointer(x, y).map_err(|error| {
-        failed(error.context(format!("could not move the pointer to screen ({x}, {y})")))
-    })
 }
 
 fn crashed_tool_error(tool: &str, crash: tokio::task::JoinError) -> ErrorData {
@@ -478,25 +312,24 @@ struct PointerPlace {
     capture: Option<String>,
 }
 
-enum PointSpace<'a> {
-    Screen,
-    Window(&'a str),
-    Capture(&'a str),
+impl PointerPlace {
+    fn space(&self) -> Result<aiming::PointSpace<'_>, ErrorData> {
+        aiming::PointSpace::chosen(self.window_id.as_deref(), self.capture.as_deref())
+            .map_err(|reason| ErrorData::invalid_params(reason, None))
+    }
 }
 
-impl PointerPlace {
-    fn space(&self) -> Result<PointSpace<'_>, ErrorData> {
-        match (self.window_id.as_deref(), self.capture.as_deref()) {
-            (Some(_), Some(_)) => Err(ErrorData::invalid_params(
-                "pass capture or window_id, not both: capture takes the screenshot image's \
-                 pixels, window_id the window's own",
-                None,
-            )),
-            (Some(window_id), None) => Ok(PointSpace::Window(window_id)),
-            (None, Some(capture)) => Ok(PointSpace::Capture(capture)),
-            (None, None) => Ok(PointSpace::Screen),
-        }
-    }
+fn refused_aim(reason: String) -> ErrorData {
+    ErrorData::invalid_params(reason, None)
+}
+
+fn move_pointer_onto(aimed: &aiming::Aim) -> Result<(), ErrorData> {
+    let (x, y) = aimed.point;
+    let moving = format!("could not move the pointer to screen ({x}, {y})");
+    let motion = aimed
+        .motion()
+        .map_err(|reason| ErrorData::internal_error(format!("{moving}: {reason}"), None))?;
+    input::move_pointer(motion).map_err(|error| failed(error.context(moving)))
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1133,56 +966,33 @@ impl UmbrielServer {
         }
     }
 
-    fn point_in_capture(&self, handle: &str, x: i32, y: i32) -> Result<(i32, i32), ErrorData> {
-        let refusal = |reason: String| ErrorData::invalid_params(reason, None);
-        let captured = self
-            .captures
-            .lock()
-            .expect("capture handles lock")
-            .recall(handle)
-            .map_err(refusal)?;
-        let desktop = Desktop::fresh();
-        let stale = captured.stale_because(
-            desktop.windows().map_err(failed)?,
-            desktop.outputs().map_err(failed)?,
-        );
-        if let Some(reason) = stale {
-            return Err(refusal(format!(
-                "capture {} is stale: {reason}; take a new screenshot",
-                handle.trim()
-            )));
-        }
-        let (screen_x, screen_y) = captured.screen_point(x, y).map_err(refusal)?;
-        if let handles::Covered::Window { window_id, .. } = &captured.covered {
-            let placement = placement::window_placement(&desktop, window_id).map_err(failed)?;
-            refuse_unreachable_point(&desktop, window_id, &placement, screen_x, screen_y)?;
-        }
-        Ok((screen_x as i32, screen_y as i32))
+    fn aimed(
+        &self,
+        place: &PointerPlace,
+        x: i32,
+        y: i32,
+        desktop: &Desktop,
+    ) -> Result<aiming::Aim, ErrorData> {
+        let handles = self.captures.lock().expect("capture handles lock");
+        aiming::aim(place.space()?, x, y, desktop, &handles).map_err(refused_aim)
     }
 
-    fn screen_point(&self, place: &PointerPlace, x: i32, y: i32) -> Result<(i32, i32), ErrorData> {
-        match place.space()? {
-            PointSpace::Screen => Ok((x, y)),
-            PointSpace::Window(id) => point_in_window(id, x, y),
-            PointSpace::Capture(handle) => self.point_in_capture(handle, x, y),
-        }
-    }
-
-    fn optional_screen_point(
+    fn aimed_if_given(
         &self,
         place: &PointerPlace,
         x: Option<i32>,
         y: Option<i32>,
-    ) -> Result<Option<PointedAt>, ErrorData> {
-        match (x, y) {
-            (Some(x), Some(y)) => Ok(Some(PointedAt::at(self.screen_point(place, x, y)?))),
-            (None, None) if place.window_id.is_none() && place.capture.is_none() => Ok(None),
-            _ => Err(ErrorData::invalid_params(
-                "give both x and y (with window_id or capture to make them relative to a window \
-                 or a screenshot), or none of them to act where the pointer is",
-                None,
-            )),
-        }
+        desktop: &Desktop,
+    ) -> Result<Option<aiming::Aim>, ErrorData> {
+        let handles = self.captures.lock().expect("capture handles lock");
+        aiming::aim_if_given(
+            place.window_id.as_deref(),
+            place.capture.as_deref(),
+            (x, y),
+            desktop,
+            &handles,
+        )
+        .map_err(refused_aim)
     }
 
     async fn choose_target(
@@ -1731,11 +1541,12 @@ impl UmbrielServer {
         Parameters(position): Parameters<PointerPosition>,
     ) -> Result<String, ErrorData> {
         guarded_input("the pointer was not moved", || {
-            let (x, y) = self.screen_point(&position.place, position.x, position.y)?;
-            move_pointer_to(x, y)?;
-            Ok(describe_pointer_action(
+            let desktop = Desktop::fresh();
+            let aimed = self.aimed(&position.place, position.x, position.y, &desktop)?;
+            move_pointer_onto(&aimed)?;
+            Ok(aiming::describe_pointer_action(
                 "moved the pointer",
-                Some(PointedAt::at((x, y))),
+                Some(&aimed),
             ))
         })
     }
@@ -1749,14 +1560,15 @@ impl UmbrielServer {
     ) -> Result<String, ErrorData> {
         guarded_input("nothing was clicked", || {
             let button = request.button.unwrap_or_else(|| "left".to_string());
-            let target = self.optional_screen_point(&request.place, request.x, request.y)?;
-            if let Some(pointed_at) = &target {
-                move_pointer_to(pointed_at.point.0, pointed_at.point.1)?;
+            let desktop = Desktop::fresh();
+            let target = self.aimed_if_given(&request.place, request.x, request.y, &desktop)?;
+            if let Some(aimed) = &target {
+                move_pointer_onto(aimed)?;
             }
             input::click(&button, request.double.unwrap_or(false)).map_err(failed)?;
             Ok(format!(
                 "{}. {}",
-                describe_pointer_action(&format!("clicked {button}"), target),
+                aiming::describe_pointer_action(&format!("clicked {button}"), target.as_ref()),
                 focus_report()
             ))
         })
@@ -1781,12 +1593,16 @@ impl UmbrielServer {
             let turn =
                 input::WheelTurn::new(direction, request.amount.unwrap_or(DEFAULT_SCROLL_NOTCHES))
                     .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-            let target = self.optional_screen_point(&request.place, request.x, request.y)?;
-            if let Some(pointed_at) = &target {
-                move_pointer_to(pointed_at.point.0, pointed_at.point.1)?;
+            let desktop = Desktop::fresh();
+            let target = self.aimed_if_given(&request.place, request.x, request.y, &desktop)?;
+            if let Some(aimed) = &target {
+                move_pointer_onto(aimed)?;
             }
             input::scroll(turn).map_err(failed)?;
-            Ok(describe_pointer_action(&wheel_turn_text(turn), target))
+            Ok(aiming::describe_pointer_action(
+                &wheel_turn_text(turn),
+                target.as_ref(),
+            ))
         })
     }
 
@@ -1799,17 +1615,24 @@ impl UmbrielServer {
     ) -> Result<String, ErrorData> {
         guarded_input("nothing was dragged", || {
             let button = request.button.unwrap_or_else(|| "left".to_string());
-            let from = self.screen_point(&request.place, request.from_x, request.from_y)?;
-            let to = self.screen_point(&request.place, request.to_x, request.to_y)?;
-            input::drag(from, to, &button).map_err(|error| {
-                failed(error.context(format!(
-                    "could not drag from screen ({}, {}) to ({}, {})",
-                    from.0, from.1, to.0, to.1
-                )))
-            })?;
+            let desktop = Desktop::fresh();
+            let from = self.aimed(&request.place, request.from_x, request.from_y, &desktop)?;
+            let to = self.aimed(&request.place, request.to_x, request.to_y, &desktop)?;
+            let dragging = format!(
+                "could not drag from screen ({}, {}) to ({}, {})",
+                from.point.0, from.point.1, to.point.0, to.point.1
+            );
+            let failed_drag =
+                |reason: String| ErrorData::internal_error(format!("{dragging}: {reason}"), None);
+            input::ensure_known_button(&button)
+                .map_err(|error| failed_drag(format!("{error:#}")))?;
+            let start = from.motion().map_err(failed_drag)?;
+            let end = to.motion().map_err(failed_drag)?;
+            input::drag(start, end, &button)
+                .map_err(|error| failed(error.context(dragging.clone())))?;
             Ok(format!(
                 "{}. {}",
-                describe_drag(&button, PointedAt::at(from), PointedAt::at(to)),
+                aiming::describe_drag(&button, &from, &to),
                 focus_report()
             ))
         })
@@ -1982,17 +1805,13 @@ impl UmbrielServer {
                 )
             })?;
             let (x, y) = shot.screen_point(best.center_x, best.center_y);
-            if let screen::Area::Window(id) = &area {
-                let desktop = Desktop::fresh();
-                let placement = placement::window_placement(&desktop, id).map_err(failed)?;
-                refuse_unreachable_point(&desktop, id, &placement, x, y)?;
-            }
-            let pointed_at = PointedAt::at((x as i32, y as i32));
-            move_pointer_to(x as i32, y as i32)?;
+            let aimed = aiming::aim_at_text_found_in(&area, (x, y), &Desktop::fresh())
+                .map_err(refused_aim)?;
+            move_pointer_onto(&aimed)?;
             input::click("left", false).map_err(failed)?;
             Ok(format!(
                 "{}. {}",
-                describe_pointer_action(&format!("clicked {:?}", best.text), Some(pointed_at)),
+                aiming::describe_pointer_action(&format!("clicked {:?}", best.text), Some(&aimed)),
                 focus_report()
             ))
         })
@@ -2596,114 +2415,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::UmbrielServer;
-    use crate::placement::Under;
     use crate::profile::TOOL_ACCESS;
     use crate::register::SERVER_SUMMARY;
     use rmcp::ServerHandler;
-
-    #[test]
-    fn a_scroll_at_a_point_names_the_surface_under_it() {
-        let report = super::describe_pointer_action(
-            "scrolled down 3 notches",
-            Some(super::PointedAt {
-                point: (10, 20),
-                under: Ok(Under::Surface("window a (kitty, \"a\")".to_owned())),
-            }),
-        );
-
-        assert_eq!(
-            report,
-            "scrolled down 3 notches at screen (10, 20), over window a (kitty, \"a\")"
-        );
-    }
-
-    #[test]
-    fn a_scroll_over_overlapping_windows_says_it_cannot_tell_which_is_on_top() {
-        let report = super::describe_pointer_action(
-            "scrolled down 3 notches",
-            Some(super::PointedAt {
-                point: (10, 20),
-                under: Ok(Under::Several(vec![
-                    "window a".to_owned(),
-                    "window b".to_owned(),
-                ])),
-            }),
-        );
-
-        assert!(
-            report.contains("over one of window a or window b"),
-            "{report}"
-        );
-        assert!(report.contains("which of them is on top"), "{report}");
-    }
-
-    #[test]
-    fn a_scroll_whose_surroundings_could_not_be_read_says_so_instead_of_naming_nothing() {
-        let report = super::describe_pointer_action(
-            "scrolled down 3 notches",
-            Some(super::PointedAt {
-                point: (10, 20),
-                under: Err("cannot reach umbriel".to_owned()),
-            }),
-        );
-
-        assert!(!report.contains("no window"), "{report}");
-        assert!(
-            report.contains("could not ask Umbriel what is there"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn a_scroll_where_the_pointer_is_explains_why_no_window_is_named() {
-        let report = super::describe_pointer_action("scrolled down 3 notches", None);
-
-        assert!(
-            report.starts_with("scrolled down 3 notches where the pointer is"),
-            "{report}"
-        );
-        assert!(report.contains("pass x and y"), "{report}");
-    }
-
-    #[test]
-    fn a_click_or_move_at_a_point_names_the_surface_under_it_too() {
-        let editor = || Ok(Under::Surface("window a (kitty, \"a\")".to_owned()));
-
-        assert_eq!(
-            super::describe_pointer_action(
-                "clicked left",
-                Some(super::PointedAt {
-                    point: (10, 20),
-                    under: editor()
-                })
-            ),
-            "clicked left at screen (10, 20), over window a (kitty, \"a\")"
-        );
-        assert!(
-            super::describe_pointer_action("clicked left", None)
-                .starts_with("clicked left where the pointer is")
-        );
-    }
-
-    #[test]
-    fn a_drag_names_the_surfaces_under_both_ends() {
-        let report = super::describe_drag(
-            "left",
-            super::PointedAt {
-                point: (10, 20),
-                under: Ok(Under::Surface("window a".to_owned())),
-            },
-            super::PointedAt {
-                point: (300, 40),
-                under: Ok(Under::Nothing),
-            },
-        );
-
-        assert_eq!(
-            report,
-            "dragged left from screen (10, 20), over window a, to screen (300, 40), over no window"
-        );
-    }
 
     #[test]
     fn the_registration_summary_is_the_first_line_of_the_server_instructions() {

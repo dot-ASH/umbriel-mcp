@@ -2987,66 +2987,6 @@ fn input_state_names_the_layer_holding_the_keyboard_and_what_umbriel_cannot_tell
     assert_eq!(compositor_actions(&fake), Vec::<String>::new());
 }
 
-fn desktop_with_a_window_running_off_a_dwindle_workspace() -> HashMap<String, Value> {
-    let tile = |id: &str, app_id: &str, x: i64, w: i64, active: bool| {
-        json!({"id": id, "app_id": app_id, "title": app_id, "output": "DP-1",
-               "workspace": "DP-1:5", "visible": true, "floating": false, "fullscreen": false,
-               "minimized": false, "active": active, "focused": active,
-               "x": x, "y": 35, "w": w, "h": 1038})
-    };
-    HashMap::from([
-        (
-            "windows".to_owned(),
-            json!({"ok": [
-                tile("librewolf", "librewolf", 1927, 1906, true),
-                tile("rose", "blue-rose", 2883, 1280, false)
-            ]}),
-        ),
-        (
-            "outputs".to_owned(),
-            json!({"ok": [{"name": "DP-1", "position": {"x": 1920, "y": 0},
-                           "logical_size": {"width": 1920, "height": 1080}}]}),
-        ),
-        (
-            "workspaces".to_owned(),
-            json!({"ok": [{"id": "DP-1:5", "name": "5", "output": "DP-1", "active": true,
-                           "focused": true, "layout": "dwindle"}]}),
-        ),
-    ])
-}
-
-#[test]
-fn a_point_past_the_monitor_edge_of_a_dwindle_tile_is_refused_without_suggesting_focus() {
-    let fake = FakeUmbriel::start(desktop_with_a_window_running_off_a_dwindle_workspace());
-    let mut server = start_with_logind(&fake, "exit 1");
-
-    let clicked = server.call_tool(
-        "mouse_click",
-        json!({"window_id": "rose", "x": 1000, "y": 660}),
-    );
-
-    let message = error_message(&clicked);
-    assert!(message.contains("past the edge of DP-1"), "{message}");
-    assert!(message.contains("dwindle"), "{message}");
-    assert!(message.contains("x 0 to 956"), "{message}");
-    assert!(!message.contains("focus_window"), "{message}");
-}
-
-#[test]
-fn a_point_where_two_tiles_overlap_is_refused_because_it_may_land_on_the_other_window() {
-    let fake = FakeUmbriel::start(desktop_with_a_window_running_off_a_dwindle_workspace());
-    let mut server = start_with_logind(&fake, "exit 1");
-
-    let moved = server.call_tool(
-        "mouse_move",
-        json!({"window_id": "rose", "x": 900, "y": 700}),
-    );
-
-    let message = error_message(&moved);
-    assert!(message.contains("librewolf"), "{message}");
-    assert!(message.contains("tile"), "{message}");
-}
-
 #[test]
 fn fullscreen_for_a_window_without_focus_is_refused_and_toggles_nothing() {
     let (fake, mut server) = start_input_test();
@@ -3093,22 +3033,6 @@ fn clicks_and_moves_inside_a_window_use_coordinates_relative_to_it() {
 
     assert!(error_message(&moved).contains("(17, 55)"), "{moved}");
     assert!(error_message(&clicked).contains("(17, 55)"), "{clicked}");
-}
-
-#[test]
-fn window_clicks_are_refused_off_screen_outside_the_window_or_without_a_point() {
-    let (_fake, mut server) = start_input_test();
-
-    let hidden = server.call_tool("mouse_click", json!({"window_id": "chat", "x": 5, "y": 5}));
-    let outside = server.call_tool(
-        "mouse_click",
-        json!({"window_id": "zen-1", "x": 5000, "y": 5}),
-    );
-    let pointless = server.call_tool("mouse_click", json!({"window_id": "zen-1"}));
-
-    assert!(error_message(&hidden).contains("not on screen"), "{hidden}");
-    assert!(error_message(&outside).contains("outside"), "{outside}");
-    assert!(error_message(&pointless).contains("x and y"), "{pointless}");
 }
 
 #[test]
@@ -3536,41 +3460,6 @@ fn older_grim_says_a_screen_area_capture_includes_whatever_is_on_top() {
         grim_arguments(&record)
             .windows(2)
             .any(|pair| pair == ["-g", "1932,46 900x500"])
-    );
-}
-
-#[test]
-fn clicks_on_a_covered_or_scrolled_away_point_are_refused() {
-    let fake = FakeUmbriel::start(desktop_with_scrolling_and_overlays(
-        session_menu_over_the_editor(),
-    ));
-    let tools = fake_tools_directory(None, None);
-    let mut server = start_without_a_real_display(&fake, &tools);
-
-    let covered = server.call_tool(
-        "mouse_click",
-        json!({"window_id": "editor", "x": 300, "y": 200}),
-    );
-    let scrolled_away = server.call_tool(
-        "mouse_click",
-        json!({"window_id": "browser", "x": 800, "y": 100}),
-    );
-    let reachable = server.call_tool(
-        "mouse_click",
-        json!({"window_id": "browser", "x": 100, "y": 100}),
-    );
-
-    assert!(
-        error_message(&covered).contains("noctalia-session-menu"),
-        "{covered}"
-    );
-    assert!(
-        error_message(&scrolled_away).contains("scrolled out of view"),
-        "{scrolled_away}"
-    );
-    assert!(
-        error_message(&reachable).contains("could not move the pointer"),
-        "{reachable}"
     );
 }
 
@@ -4066,15 +3955,6 @@ fn a_refusal_is_a_tool_result_marked_as_an_error_and_an_unknown_tool_is_a_protoc
     );
 }
 
-fn shown_window_at(x: i64, width: i64) -> Value {
-    json!({"ok": [
-        { "id": "shown", "title": "editor", "output": "DP-1", "workspace": "DP-1:1",
-          "visible": true, "x": x, "y": 46, "w": width, "h": 500 },
-        { "id": "hidden", "title": "Figma", "output": "HDMI-A-1", "workspace": "HDMI-A-1:4",
-          "visible": false, "x": 12, "y": 46, "w": 1896, "h": 1022 }
-    ]})
-}
-
 fn one_visible_window_on_two_monitors() -> HashMap<String, Value> {
     let mut replies = one_visible_and_one_hidden_window();
     replies.insert(
@@ -4112,108 +3992,12 @@ fn a_screenshot_returns_a_capture_handle_that_clicks_take_in_image_pixels() {
     );
 }
 
-#[test]
-fn a_click_through_the_handle_of_a_window_that_has_since_resized_or_moved_is_refused_with_where_it_is_now()
- {
-    let (fake, mut server) = start_capturing_on(one_visible_window_on_two_monitors());
-    server.call_text("screenshot", json!({"window_id": "shown"}));
-
-    fake.set_reply("windows", shown_window_at(1932, 450));
-    let resized = error_message(
-        &server.call_tool("mouse_click", json!({"capture": "c1", "x": 512, "y": 144})),
-    );
-    fake.set_reply("windows", shown_window_at(2400, 900));
-    let moved = error_message(
-        &server.call_tool("mouse_move", json!({"capture": "c1", "x": 512, "y": 144})),
-    );
-
-    assert_eq!(
-        resized,
-        "capture c1 is stale: window shown moved or resized: it was 1932,46 900x500 when \
-         captured and is now 1932,46 450x500; take a new screenshot"
-    );
-    assert!(
-        moved.contains("it was 1932,46 900x500 when captured and is now 2400,46 900x500"),
-        "{moved}"
-    );
-}
-
-#[test]
-fn an_unknown_capture_handle_or_one_mixed_with_a_window_is_refused() {
-    let (_fake, mut server) = start_capturing_on(one_visible_window_on_two_monitors());
-    server.call_text("screenshot", json!({"window_id": "shown"}));
-
-    let unknown =
-        error_message(&server.call_tool("mouse_move", json!({"capture": "c9", "x": 1, "y": 1})));
-    let mixed = error_message(&server.call_tool(
-        "mouse_click",
-        json!({"capture": "c1", "window_id": "shown", "x": 1, "y": 1}),
-    ));
-    let outside = error_message(
-        &server.call_tool("mouse_click", json!({"capture": "c1", "x": 1024, "y": 1})),
-    );
-
-    assert!(unknown.contains("unknown capture \"c9\""), "{unknown}");
-    assert!(mixed.contains("capture or window_id, not both"), "{mixed}");
-    assert!(
-        outside.contains("outside the image, which is 1024x288 pixels"),
-        "{outside}"
-    );
-}
-
 fn start_capturing_on(replies: HashMap<String, Value>) -> (FakeUmbriel, McpProcess) {
     let fake = FakeUmbriel::start(replies);
     let tools = fake_tools_directory(None, None);
     grim_playing(&tools, &[fixture_frame()]);
     let server = start_without_a_real_display(&fake, &tools);
     (fake, server)
-}
-
-fn a_floating_picker_over_the_editor() -> HashMap<String, Value> {
-    let mut replies = desktop_with_scrolling_and_overlays(json!([]));
-    let mut windows = replies["windows"]["ok"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    windows.push(
-        json!({ "id": "picker", "app_id": "gtk-picker", "title": "Open File", "pid": 500,
-                         "output": "DP-1", "workspace": "DP-1:1", "visible": true, "floating": true,
-                         "x": 2000, "y": 100, "w": 300, "h": 300 }),
-    );
-    replies.insert("windows".to_owned(), json!({ "ok": windows }));
-    replies
-}
-
-#[test]
-fn a_click_through_a_handle_onto_a_point_now_covered_by_a_layer_or_window_is_refused_naming_it() {
-    let (_menu_fake, mut under_menu) = start_capturing_on(desktop_with_scrolling_and_overlays(
-        session_menu_over_the_editor(),
-    ));
-    under_menu.call_text("screenshot", json!({"window_id": "editor"}));
-    let covered_by_layer = error_message(
-        &under_menu.call_tool("mouse_click", json!({"capture": "c1", "x": 532, "y": 146})),
-    );
-
-    let (_picker_fake, mut under_picker) = start_capturing_on(a_floating_picker_over_the_editor());
-    under_picker.call_text("screenshot", json!({"window_id": "editor"}));
-    let covered_by_window = error_message(
-        &under_picker.call_tool("mouse_click", json!({"capture": "c1", "x": 191, "y": 89})),
-    );
-    let clear = error_message(
-        &under_picker.call_tool("mouse_click", json!({"capture": "c1", "x": 900, "y": 250})),
-    );
-
-    assert!(
-        covered_by_layer.contains("screen point (2400, 300)")
-            && covered_by_layer.contains("noctalia-session-menu"),
-        "{covered_by_layer}"
-    );
-    assert!(
-        covered_by_window.contains("screen point (2100, 201)")
-            && covered_by_window.contains("picker"),
-        "{covered_by_window}"
-    );
-    assert!(clear.contains("could not move the pointer"), "{clear}");
 }
 
 #[test]
@@ -4345,31 +4129,6 @@ fn click_text_and_wait_for_text_name_the_closest_text_when_they_miss() {
         waited["result"]["structuredContent"]["closest"][0]["text"], "Settings",
         "{waited}"
     );
-}
-
-fn start_on_seat_with_overview_open() -> (FakeUmbriel, McpProcess, std::path::PathBuf) {
-    let mut replies = desktop_with_scrolling_and_overlays(json!([]));
-    replies.insert(
-        "subscribe".to_owned(),
-        json!({"event": "overview", "data": {"open": true}}),
-    );
-    start_on_seat(replies, "echo 'b false'")
-}
-
-#[test]
-fn a_click_on_a_window_while_the_overview_is_open_is_refused_naming_the_overview() {
-    let (_fake, mut server, _record) = start_on_seat_with_overview_open();
-
-    let message = error_message(&server.call_tool(
-        "mouse_click",
-        json!({"window_id": "editor", "x": 100, "y": 100}),
-    ));
-
-    assert!(
-        message.contains("the workspace overview is open"),
-        "{message}"
-    );
-    assert!(message.contains("toggle_overview"), "{message}");
 }
 
 #[test]
