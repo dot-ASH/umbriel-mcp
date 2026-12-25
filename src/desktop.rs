@@ -205,14 +205,12 @@ impl Desktop {
         Desktop::reading_with(Box::new(|command: &str| umbriel_reply(command, false)))
     }
 
-    pub fn taken_now() -> Desktop {
-        let desktop = Desktop::fresh();
-        let _ = desktop.windows();
-        let _ = desktop.outputs();
-        let _ = desktop.layers();
-        let _ = desktop.workspaces();
-        desktop.overview_open();
-        desktop
+    pub fn cache_every_listing(&self) {
+        let _ = self.windows();
+        let _ = self.outputs();
+        let _ = self.layers();
+        let _ = self.workspaces();
+        self.overview_open();
     }
 
     pub fn followed() -> Desktop {

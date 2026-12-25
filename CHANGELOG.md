@@ -22,9 +22,12 @@
   - Actions whose state Umbriel does not report return `sent <action>: its effect was not
     checked …` instead of `ok: <action>`.
   - Tools that act on the focused window are refused when no window has focus.
-- `run_action` checks `workspace-switch`, `window-move-to-workspace`, `window-toggle-floating`,
-  `window-toggle-fullscreen`, `workspace-set-layout`, `overview-toggle`, `window-close` and
-  `window-kill` like the dedicated tools, in either action syntax, and always sends them. Other
+- `run_action` checks `workspace-switch`, `window-move-to-workspace`,
+  `window-move-to-workspace-silent`, `column-move-to-workspace`, `window-toggle-floating`,
+  `window-toggle-fullscreen`, the four `window-modify-*` resizes, `workspace-set-layout`,
+  `overview-toggle`, `window-close` and `window-kill` like the dedicated tools, in either action
+  syntax, and always sends them exactly as written. For the silent move, the column move and the
+  resizes this replaces the earlier `sent …: windows changed` report with a checked result. Other
   actions return `sent <action>: <what> changed`, or say that nothing visible changed in windows
   (a changed title does not count), workspaces or the overview within 1 s and that it cannot
   check every action.

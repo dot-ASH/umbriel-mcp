@@ -1,7 +1,7 @@
 mod actions;
 mod approval;
 mod capture_target;
-mod checks;
+mod checked_actions;
 mod compositor;
 mod config_edit;
 mod desktop;
@@ -353,207 +353,8 @@ fn start_program(launch: &approval::Launch) -> Result<(), ErrorData> {
     }
 }
 
-fn acted_and_checked(
-    action: actions::CompositorAction,
-    expectation: checks::Expectation,
-) -> Result<String, ErrorData> {
-    if let Some(nothing_to_do) = expectation.already(&Desktop::fresh()) {
-        return Ok(nothing_to_do);
-    }
-    sent_and_checked(expectation, || ipc::perform(&action).map_err(failed))
-}
-
-fn sent_and_checked(
-    expectation: checks::Expectation,
-    send: impl FnOnce() -> Result<(), ErrorData>,
-) -> Result<String, ErrorData> {
-    send()?;
-    let (_, desktop) = checks::wait_until(expectation.wait(), |desktop| {
-        expectation.met(desktop) || expectation.answered_instead(desktop).is_some()
-    });
-    if expectation.met(&desktop) {
-        Ok(expectation.success(&desktop))
-    } else if let Some(answer) = expectation.answered_instead(&desktop) {
-        Ok(answer)
-    } else {
-        Err(ErrorData::internal_error(
-            expectation.no_effect(&desktop),
-            None,
-        ))
-    }
-}
-
-fn closed_and_checked(
-    action_name: &str,
-    window_id: Option<&str>,
-    nothing_done: &str,
-) -> Result<String, ErrorData> {
-    let desktop = Desktop::fresh();
-    acted_and_checked(
-        actions::CompositorAction::on_window(action_name, window_id),
-        checks::Expectation::WindowGone {
-            window_id: chosen_or_focused_window(&desktop, window_id, nothing_done)?,
-            windows_before: checks::window_ids(&desktop),
-        },
-    )
-}
-
-fn checked_toggle(
-    window_id: Option<&str>,
-    action: actions::CompositorAction,
-    flag: checks::WindowFlag,
-) -> Result<String, ErrorData> {
-    let desktop = Desktop::fresh();
-    let window_id = chosen_or_focused_window(&desktop, window_id, "nothing was toggled")?;
-    let was = desktop
-        .window(&window_id)
-        .ok()
-        .flatten()
-        .is_some_and(|window| flag.of(window));
-    acted_and_checked(
-        action,
-        checks::Expectation::WindowFlagFlipped {
-            window_id,
-            flag,
-            was,
-        },
-    )
-}
-
-fn chosen_or_focused_window(
-    desktop: &Desktop,
-    window_id: Option<&str>,
-    nothing_done: &str,
-) -> Result<String, ErrorData> {
-    if let Some(id) = window_id {
-        return Ok(id.to_owned());
-    }
-    desktop
-        .focused_window()
-        .map_err(failed)?
-        .map(|window| window.id)
-        .ok_or_else(|| {
-            ErrorData::invalid_params(format!("no window has focus, so {nothing_done}"), None)
-        })
-}
-
-fn refuse_an_unresolvable_workspace(action: &str) -> Result<(), ErrorData> {
-    let Some(words) = actions::words_for_command_line(action)
-        .ok()
-        .and_then(|words| actions::ActionWords::read(&words))
-    else {
-        return Ok(());
-    };
-    let Some(selector) = words
-        .argument
-        .as_deref()
-        .filter(|_| actions::selects_a_workspace(&words.name))
-    else {
-        return Ok(());
-    };
-    let desktop = Desktop::fresh();
-    workspaces::the_one(selector, words.output.as_deref(), workspaces_of(&desktop)?)
-        .map(|_| ())
-        .map_err(|reason| ErrorData::invalid_params(format!("{reason}; nothing was sent"), None))
-}
-
-fn raw_expectation(action: &str) -> Option<checks::Expectation> {
-    let words = actions::ActionWords::read(&actions::words_for_command_line(action).ok()?)?;
-    let desktop = Desktop::fresh();
-    let workspace = || {
-        workspaces::the_one(
-            words.argument.as_deref()?,
-            words.output.as_deref(),
-            desktop.workspaces().ok()?,
-        )
-        .ok()
-        .cloned()
-    };
-    let window_id = || {
-        let chosen = words.window.as_deref().or(words.argument.as_deref());
-        chosen_or_focused_window(&desktop, chosen, "nothing was checked").ok()
-    };
-    let flipped = |flag: checks::WindowFlag| {
-        let window_id = window_id()?;
-        let was = desktop
-            .window(&window_id)
-            .ok()
-            .flatten()
-            .is_some_and(|window| flag.of(window));
-        Some(checks::Expectation::WindowFlagFlipped {
-            window_id,
-            flag,
-            was,
-        })
-    };
-    match words.name.as_str() {
-        "workspace-switch" => Some(checks::Expectation::WorkspaceShown {
-            workspace: workspace()?,
-        }),
-        "window-move-to-workspace" => Some(checks::Expectation::WindowOnWorkspace {
-            workspace: workspace()?,
-            window_id: chosen_or_focused_window(
-                &desktop,
-                words.window.as_deref(),
-                "nothing was checked",
-            )
-            .ok()?,
-        }),
-        "window-toggle-floating" => flipped(checks::WindowFlag::Floating),
-        "window-toggle-fullscreen" => flipped(checks::WindowFlag::Fullscreen),
-        "workspace-set-layout" => Some(checks::Expectation::LayoutIs {
-            workspace: desktop
-                .workspaces()
-                .ok()?
-                .iter()
-                .find(|workspace| workspace.focused)?
-                .clone(),
-            layout: words.argument.as_deref()?.trim().to_lowercase(),
-        }),
-        "overview-toggle" => Some(checks::Expectation::OverviewOpen(!desktop.overview_open()?)),
-        "window-close" | "window-kill" => Some(checks::Expectation::WindowGone {
-            window_id: window_id()?,
-            windows_before: checks::window_ids(&desktop),
-        }),
-        _ => None,
-    }
-}
-
-fn what_changed(before: &Desktop, after: &Desktop) -> Vec<&'static str> {
-    let mut changed = Vec::new();
-    let without_titles = |desktop: &Desktop| -> Vec<serde_json::Value> {
-        desktop
-            .window_listing()
-            .unwrap_or_default()
-            .iter()
-            .cloned()
-            .map(|mut window| {
-                if let Some(fields) = window.as_object_mut() {
-                    fields.remove("title");
-                }
-                window
-            })
-            .collect()
-    };
-    if without_titles(before) != without_titles(after) {
-        changed.push("windows");
-    }
-    if before.workspaces().unwrap_or_default() != after.workspaces().unwrap_or_default() {
-        changed.push("workspaces");
-    }
-    if before.overview_open() != after.overview_open() {
-        changed.push("the overview");
-    }
-    changed
-}
-
-fn acted_unchecked(action: actions::CompositorAction) -> Result<String, ErrorData> {
-    ipc::perform(&action).map_err(failed)?;
-    Ok(format!(
-        "sent {}: its effect was not checked because Umbriel did not report the state it would \
-         change",
-        action.summary()
-    ))
+fn tool_answer(answer: Result<String, String>) -> Result<String, ErrorData> {
+    answer.map_err(|reason| ErrorData::internal_error(reason, None))
 }
 
 fn workspaces_of(desktop: &Desktop) -> Result<&[workspaces::Workspace], ErrorData> {
@@ -577,28 +378,6 @@ fn with_positions(
         }
     }
     listing
-}
-
-fn resolved_workspace(target: &WorkspaceTarget) -> Result<workspaces::Workspace, ErrorData> {
-    let desktop = Desktop::fresh();
-    workspaces::the_one(
-        &target.workspace,
-        target.output.as_deref(),
-        workspaces_of(&desktop)?,
-    )
-    .cloned()
-    .map_err(|reason| ErrorData::invalid_params(reason, None))
-}
-
-fn on_resolved_workspace(
-    name: &str,
-    workspace: &workspaces::Workspace,
-) -> actions::CompositorAction {
-    actions::CompositorAction::on_workspace(
-        name,
-        &workspace.index.to_string(),
-        Some(&workspace.output),
-    )
 }
 
 fn refused(reason: String) -> ErrorData {
@@ -1732,13 +1511,13 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        let workspace = resolved_workspace(&target)?;
-        acted_and_checked(
-            on_resolved_workspace("workspace-switch", &workspace),
-            checks::Expectation::WorkspaceShown {
-                workspace: workspace.clone(),
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::SwitchWorkspace {
+                workspace: target.workspace,
+                output: target.output,
             },
-        )
+        ))
     }
 
     #[tool(
@@ -1781,11 +1560,12 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        closed_and_checked(
-            "window-close",
-            target.window_id.as_deref(),
-            "nothing was closed",
-        )
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::Close {
+                window_id: target.window_id,
+            },
+        ))
     }
 
     #[tool(
@@ -1795,11 +1575,12 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        closed_and_checked(
-            "window-kill",
-            target.window_id.as_deref(),
-            "nothing was killed",
-        )
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::Kill {
+                window_id: target.window_id,
+            },
+        ))
     }
 
     #[tool(
@@ -1809,15 +1590,14 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        let workspace = resolved_workspace(&target)?;
-        let window_id = chosen_or_focused_window(&Desktop::fresh(), None, "nothing would move")?;
-        acted_and_checked(
-            on_resolved_workspace("window-move-to-workspace", &workspace),
-            checks::Expectation::WindowOnWorkspace {
-                window_id,
-                workspace: workspace.clone(),
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::MoveWindow {
+                workspace: target.workspace,
+                output: target.output,
+                silently: false,
             },
-        )
+        ))
     }
 
     #[tool(
@@ -1830,11 +1610,10 @@ impl UmbrielServer {
         if let Some(id) = &guard.window_id {
             require_keyboard_focus(id, "nothing was toggled")?;
         }
-        checked_toggle(
-            None,
-            actions::CompositorAction::plain("window-toggle-fullscreen"),
-            checks::WindowFlag::Fullscreen,
-        )
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::ToggleFullscreen { window_id: None },
+        ))
     }
 
     #[tool(description = "Float or tile a window; acts on the focused window when no id is given.")]
@@ -1842,14 +1621,12 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        checked_toggle(
-            target.window_id.as_deref(),
-            actions::CompositorAction::on_window(
-                "window-toggle-floating",
-                target.window_id.as_deref(),
-            ),
-            checks::WindowFlag::Floating,
-        )
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::ToggleFloating {
+                window_id: target.window_id,
+            },
+        ))
     }
 
     #[tool(
@@ -1859,33 +1636,15 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ResizeRequest>,
     ) -> Result<String, ErrorData> {
-        let verb = match request.edge.as_str() {
-            "left" => "window-modify-width-left",
-            "right" => "window-modify-width-right",
-            "up" => "window-modify-height-up",
-            "down" => "window-modify-height-down",
-            other => {
-                return Err(ErrorData::invalid_params(
-                    format!("unknown edge {other}; expected left, right, up or down"),
-                    None,
-                ));
-            }
-        };
-        let desktop = Desktop::fresh();
-        let window_id = chosen_or_focused_window(&desktop, None, "nothing was resized")?;
-        let action = actions::CompositorAction::by_delta(verb, request.delta);
-        let size = desktop
-            .window(&window_id)
-            .ok()
-            .flatten()
-            .and_then(checks::size);
-        match size {
-            Some(was) => acted_and_checked(
-                action,
-                checks::Expectation::WindowResized { window_id, was },
-            ),
-            None => acted_unchecked(action),
-        }
+        let edge = checked_actions::ResizeEdge::named(&request.edge)
+            .map_err(|reason| ErrorData::invalid_params(reason, None))?;
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::Resize {
+                edge,
+                delta: request.delta,
+            },
+        ))
     }
 
     #[tool(
@@ -1895,31 +1654,18 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<LayoutRequest>,
     ) -> Result<String, ErrorData> {
-        let action = actions::CompositorAction::set_layout(&request.mode);
-        let focused_workspace = Desktop::fresh()
-            .workspaces()
-            .ok()
-            .and_then(|workspaces| workspaces.iter().find(|workspace| workspace.focused))
-            .cloned();
-        match focused_workspace {
-            Some(workspace) => acted_and_checked(
-                action,
-                checks::Expectation::LayoutIs {
-                    workspace,
-                    layout: request.mode.trim().to_lowercase(),
-                },
-            ),
-            None => acted_unchecked(action),
-        }
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::SetLayout { mode: request.mode },
+        ))
     }
 
     #[tool(description = "Toggle the workspace overview.")]
     fn toggle_overview(&self) -> Result<String, ErrorData> {
-        let action = actions::CompositorAction::plain("overview-toggle");
-        match Desktop::fresh().overview_open() {
-            Some(open) => acted_and_checked(action, checks::Expectation::OverviewOpen(!open)),
-            None => acted_unchecked(action),
-        }
+        tool_answer(checked_actions::perform(
+            &checked_actions::LiveUmbriel,
+            checked_actions::Request::ToggleOverview,
+        ))
     }
 
     #[tool(
@@ -1936,7 +1682,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) ask the user first, like launch_app. Switching or moving to a workspace, toggling floating, fullscreen or the overview, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
+        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) ask the user first, like launch_app. Switching or moving to a workspace (silently or by column too), toggling floating, fullscreen or the overview, resizing, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
     )]
     async fn run_action(
         &self,
@@ -1952,31 +1698,10 @@ impl UmbrielServer {
                 .launch_after_asking(&peer, approval::Launch::Action(request.action))
                 .await;
         }
-        refuse_an_unresolvable_workspace(&request.action)?;
-        if let Some(expectation) = raw_expectation(&request.action) {
-            return sent_and_checked(expectation, || {
-                ipc::perform_text(&request.action).map_err(failed)
-            });
-        }
-        let before = Desktop::taken_now();
-        ipc::perform_text(&request.action).map_err(failed)?;
-        let (_, after) = checks::wait_until(checks::ACTION_WAIT, |desktop| {
-            !what_changed(&before, desktop).is_empty()
-        });
-        let changed = what_changed(&before, &after);
-        Ok(if changed.is_empty() {
-            format!(
-                "sent {}: nothing visible changed in windows, workspaces or the overview within \
-                 1 s; umbriel-mcp cannot check every action's effect, so look if it mattered",
-                request.action.trim()
-            )
-        } else {
-            format!(
-                "sent {}: {} changed",
-                request.action.trim(),
-                changed.join(" and ")
-            )
-        })
+        tool_answer(checked_actions::perform_raw(
+            &checked_actions::LiveUmbriel,
+            &request.action,
+        ))
     }
 
     #[tool(

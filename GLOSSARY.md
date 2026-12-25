@@ -12,6 +12,10 @@ _Avoid_: state, seen, snapshot (as a noun on its own)
 One display Umbriel lays windows out on, with a logical position, size and scale. "Monitor" is fine in sentences written for people.
 _Avoid_: monitor (in names), screen, display
 
+**Checked action**:
+An action umbriel-mcp sends to Umbriel and then confirms in the Desktop, answering with what changed or, when nothing did, with the state that held instead.
+_Avoid_: verified action, acted
+
 **Desktop extent**:
 The smallest rectangle around every enabled output, in logical pixels. It is the area the pointer can reach and a whole-screen capture covers; an output switched off to save power still counts.
 _Avoid_: layout, screen size

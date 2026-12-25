@@ -485,7 +485,8 @@ and `\t` as Tab.
 `run_action` accepts any action `list_actions` shows, written either way
 (`workspace-switch 2 --output DP-1` or `workspace-switch:2/DP-1`), so the compositor's full verb
 set stays reachable even where there is no dedicated tool. Actions with a dedicated tool are
-checked the same way, and a workspace that does not exist is refused before anything is sent.
+checked the same way, as are silent and column moves, and a workspace that does not exist is
+refused before anything is sent. The text is sent to Umbriel exactly as written.
 Any other action reports whether windows, workspaces or the overview changed within a second.
 
 ## Notes

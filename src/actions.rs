@@ -157,10 +157,6 @@ const WORKSPACE_SELECTING_ACTIONS: &[&str] = &[
     "column-move-to-workspace",
 ];
 
-pub fn selects_a_workspace(action_name: &str) -> bool {
-    WORKSPACE_SELECTING_ACTIONS.contains(&action_name)
-}
-
 fn legacy_form(text: &str) -> Option<(&str, &str)> {
     let first_word = text.split_whitespace().next()?;
     let (name, _) = first_word.split_once(':')?;
