@@ -54,13 +54,6 @@ pub fn query(command: &str) -> Result<Value> {
     request(json!({ "cmd": command }))
 }
 
-pub fn listing(command: &str) -> Result<Value> {
-    match crate::live_state::cached_reply(command) {
-        Some(followed) => Ok(followed),
-        None => query(command),
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     TypedActions,
@@ -178,81 +171,5 @@ pub fn perform_text(action: &str) -> Result<()> {
             "arg": crate::actions::legacy_text_for(action)?
         }))
         .map(|_| ()),
-    })
-}
-
-pub fn focused_window() -> Result<Value> {
-    match query("focused-window") {
-        Err(error) if format!("{error:#}").contains("no focused window") => Ok(Value::Null),
-        other => other,
-    }
-}
-
-pub fn windows() -> Result<Vec<Value>> {
-    Ok(query("windows")?.as_array().cloned().unwrap_or_default())
-}
-
-pub struct WindowPlacement {
-    pub geometry: String,
-    pub origin: (i64, i64),
-    pub size: (i64, i64),
-    pub shown_on_screen: bool,
-    pub on_screen: crate::placement::OnScreen,
-    pub output_area: Option<crate::placement::Rect>,
-    pub output: Option<String>,
-    pub workspace_layout: Option<String>,
-    pub drawn_over: Vec<crate::placement::Covering>,
-    pub title: Option<String>,
-}
-
-pub fn listed(command: &str) -> Vec<Value> {
-    query(command)
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default()
-}
-
-pub fn window_placement(window_id: &str) -> Result<WindowPlacement> {
-    let all_windows = windows()?;
-    let matching = crate::placement::window_by_id(&all_windows, window_id)
-        .cloned()
-        .ok_or_else(|| anyhow!("no window with id {window_id}"))?;
-    let outputs = listed("outputs");
-    let on_screen = crate::placement::on_screen(&matching, &outputs);
-    let output_area = matching
-        .get("output")
-        .and_then(Value::as_str)
-        .and_then(|name| crate::placement::output_rect(&outputs, name));
-    let drawn_over =
-        crate::placement::things_drawn_over(&matching, &all_windows, &listed("layers"));
-    let text_of =
-        |entry: &Value, key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
-    let workspace_layout = listed("workspaces")
-        .iter()
-        .find(|workspace| workspace.get("id") == matching.get("workspace"))
-        .and_then(|workspace| text_of(workspace, "layout"));
-
-    let number = |key: &str| -> Result<i64> {
-        matching
-            .get(key)
-            .and_then(Value::as_i64)
-            .ok_or_else(|| anyhow!("window {window_id} has no {key}"))
-    };
-    let (x, y) = (number("x")?, number("y")?);
-    let (width, height) = (number("w")?, number("h")?);
-    Ok(WindowPlacement {
-        geometry: format!("{x},{y} {width}x{height}"),
-        origin: (x, y),
-        size: (width, height),
-        shown_on_screen: on_screen.any_part_shown(),
-        on_screen,
-        output_area,
-        output: text_of(&matching, "output"),
-        workspace_layout,
-        drawn_over,
-        title: matching
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
     })
 }

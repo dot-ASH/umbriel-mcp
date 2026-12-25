@@ -1,4 +1,5 @@
-use serde_json::Value;
+use crate::desktop::{Desktop, LayerSurface, Output, Window};
+use anyhow::{Result, anyhow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -52,39 +53,6 @@ impl Rect {
     }
 }
 
-fn number(entry: &Value, key: &str) -> Option<i64> {
-    entry.get(key)?.as_i64()
-}
-
-pub fn window_by_id<'a>(windows: &'a [Value], window_id: &str) -> Option<&'a Value> {
-    windows
-        .iter()
-        .find(|window| window.get("id").and_then(Value::as_str) == Some(window_id))
-}
-
-pub fn window_rect(window: &Value) -> Option<Rect> {
-    Some(Rect {
-        x: number(window, "x")?,
-        y: number(window, "y")?,
-        width: number(window, "w")?,
-        height: number(window, "h")?,
-    })
-}
-
-pub fn output_rect(outputs: &[Value], name: &str) -> Option<Rect> {
-    let output = outputs
-        .iter()
-        .find(|output| output.get("name").and_then(Value::as_str) == Some(name))?;
-    let position = output.get("position")?;
-    let size = output.get("logical_size")?;
-    Some(Rect {
-        x: number(position, "x")?,
-        y: number(position, "y")?,
-        width: number(size, "width")?,
-        height: number(size, "height")?,
-    })
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnScreen {
     Hidden,
@@ -99,20 +67,20 @@ impl OnScreen {
     }
 }
 
-fn flag(window: &Value, key: &str) -> Option<bool> {
-    window.get(key).and_then(Value::as_bool)
+fn output_area(outputs: &[Output], name: Option<&str>) -> Option<Rect> {
+    let name = name?;
+    outputs
+        .iter()
+        .find(|output| output.name == name)
+        .and_then(|output| output.area)
 }
 
-pub fn on_screen(window: &Value, outputs: &[Value]) -> OnScreen {
-    let on_active_workspace = flag(window, "visible").unwrap_or(true);
-    if !on_active_workspace || flag(window, "minimized") == Some(true) {
+pub fn on_screen(window: &Window, outputs: &[Output]) -> OnScreen {
+    if !window.visible || window.minimized {
         return OnScreen::Hidden;
     }
-    let output = window
-        .get("output")
-        .and_then(Value::as_str)
-        .and_then(|name| output_rect(outputs, name));
-    let (Some(rect), Some(output)) = (window_rect(window), output) else {
+    let (Some(rect), Some(output)) = (window.area, output_area(outputs, window.output.as_deref()))
+    else {
         return OnScreen::FullyInView;
     };
     if output.contains_rect(&rect) {
@@ -142,8 +110,16 @@ fn covering(description: String, area: Rect, of: &Rect, modal: bool) -> Covering
     }
 }
 
-pub fn things_drawn_over(window: &Value, windows: &[Value], layers: &[Value]) -> Vec<Covering> {
-    let Some(rect) = window_rect(window) else {
+fn is_tiled(window: &Window) -> bool {
+    !window.floating && !window.fullscreen
+}
+
+pub fn things_drawn_over(
+    window: &Window,
+    windows: &[Window],
+    layers: &[LayerSurface],
+) -> Vec<Covering> {
+    let Some(rect) = window.area else {
         return Vec::new();
     };
     let mut found: Vec<Covering> = layers
@@ -152,32 +128,25 @@ pub fn things_drawn_over(window: &Value, windows: &[Value], layers: &[Value]) ->
         .filter(|drawn| rect.overlap(&drawn.area) > 0)
         .map(|drawn| covering(drawn.description, drawn.area, &rect, drawn.modal))
         .collect();
-    let id = window.get("id").and_then(Value::as_str);
-    let is_tiled = |entry: &Value| {
-        flag(entry, "floating") != Some(true) && flag(entry, "fullscreen") != Some(true)
-    };
-    let target_floats = flag(window, "floating") == Some(true);
     for other in windows {
-        let same_workspace = other.get("workspace") == window.get("workspace");
-        let drawn_above = flag(other, "fullscreen") == Some(true)
-            || (flag(other, "floating") == Some(true) && !target_floats);
+        let drawn_above = other.fullscreen || (other.floating && !window.floating);
         let tiles_overlap = is_tiled(window) && is_tiled(other);
-        if other.get("id").and_then(Value::as_str) == id
-            || !same_workspace
+        if other.id == window.id
+            || other.workspace != window.workspace
             || !(drawn_above || tiles_overlap)
-            || flag(other, "visible") == Some(false)
-            || flag(other, "minimized") == Some(true)
+            || !other.visible
+            || other.minimized
         {
             continue;
         }
-        let Some(other_rect) = window_rect(other) else {
+        let Some(other_rect) = other.area else {
             continue;
         };
         if rect.overlap(&other_rect) == 0 {
             continue;
         }
-        let name = other.get("app_id").and_then(Value::as_str).unwrap_or("?");
-        let other_id = other.get("id").and_then(Value::as_str).unwrap_or("?");
+        let name = other.app_id.as_deref().unwrap_or("?");
+        let other_id = if other.id.is_empty() { "?" } else { &other.id };
         let description = if drawn_above {
             format!("window {other_id} ({name})")
         } else {
@@ -198,43 +167,30 @@ struct DrawnLayer {
     modal: bool,
 }
 
-fn drawn_above_windows(layer: &Value) -> Option<DrawnLayer> {
-    if !flag(layer, "mapped").unwrap_or(true) {
+fn drawn_above_windows(layer: &LayerSurface) -> Option<DrawnLayer> {
+    if !layer.mapped {
         return None;
     }
-    let level = match layer.get("layer").and_then(Value::as_str) {
+    let level = match layer.level.as_deref() {
         Some("overlay") => "overlay",
         Some("top") => "top",
         _ => return None,
     };
-    let name = layer
-        .get("namespace")
-        .and_then(Value::as_str)
-        .unwrap_or("unnamed");
+    let name = layer.namespace.as_deref().unwrap_or("unnamed");
     Some(DrawnLayer {
         level,
         description: format!("the {level}-layer surface \"{name}\""),
-        area: window_rect(layer)?,
-        modal: layer.get("keyboard_interactivity").and_then(Value::as_str) == Some("exclusive"),
+        area: layer.area?,
+        modal: layer.takes_keyboard_exclusively,
     })
 }
 
-fn layer_under(x: i64, y: i64, layers: &[Value], level: &str) -> Option<String> {
+fn layer_under(x: i64, y: i64, layers: &[LayerSurface], level: &str) -> Option<String> {
     layers
         .iter()
         .filter_map(drawn_above_windows)
         .find(|drawn| drawn.level == level && drawn.area.contains_point(x, y))
         .map(|drawn| drawn.description)
-}
-
-pub fn describe_window(window: &Value) -> String {
-    let text = |key: &str| window.get(key).and_then(Value::as_str).unwrap_or("?");
-    format!(
-        "window {} ({}, {:?})",
-        text("id"),
-        text("app_id"),
-        text("title")
-    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -244,41 +200,33 @@ pub enum Under {
     Nothing,
 }
 
-fn windows_under<'a>(x: i64, y: i64, windows: &'a [Value], outputs: &[Value]) -> Vec<&'a Value> {
+fn windows_under<'a>(x: i64, y: i64, windows: &'a [Window], outputs: &[Output]) -> Vec<&'a Window> {
     windows
         .iter()
         .filter(|window| {
-            let on_its_output = window
-                .get("output")
-                .and_then(Value::as_str)
-                .and_then(|name| output_rect(outputs, name))
+            let on_its_output = output_area(outputs, window.output.as_deref())
                 .is_none_or(|output| output.contains_point(x, y));
             on_screen(window, outputs).any_part_shown()
                 && on_its_output
-                && window_rect(window).is_some_and(|area| area.contains_point(x, y))
+                && window.area.is_some_and(|area| area.contains_point(x, y))
         })
         .collect()
 }
 
-fn one_or_several(windows: Vec<&Value>) -> Under {
+fn one_or_several(windows: Vec<&Window>) -> Under {
     match windows.as_slice() {
         [] => Under::Nothing,
-        [window] => Under::Surface(describe_window(window)),
-        several => Under::Several(
-            several
-                .iter()
-                .map(|window| describe_window(window))
-                .collect(),
-        ),
+        [window] => Under::Surface(window.describe()),
+        several => Under::Several(several.iter().map(|window| window.describe()).collect()),
     }
 }
 
 pub fn surface_under(
     x: i64,
     y: i64,
-    windows: &[Value],
-    outputs: &[Value],
-    layers: &[Value],
+    windows: &[Window],
+    outputs: &[Output],
+    layers: &[LayerSurface],
     overview_open: bool,
 ) -> Under {
     if overview_open {
@@ -288,31 +236,103 @@ pub fn surface_under(
         return Under::Surface(overlay);
     }
     let candidates = windows_under(x, y, windows, outputs);
-    let kind = |wanted: Option<bool>, key: &str| {
-        candidates
-            .iter()
-            .copied()
-            .filter(|window| flag(window, key) == wanted)
-            .collect::<Vec<_>>()
-    };
-    let fullscreen = kind(Some(true), "fullscreen");
+    let fullscreen: Vec<&Window> = candidates
+        .iter()
+        .copied()
+        .filter(|window| window.fullscreen)
+        .collect();
     if !fullscreen.is_empty() {
         return one_or_several(fullscreen);
     }
     if let Some(top) = layer_under(x, y, layers, "top") {
         return Under::Surface(top);
     }
-    let floating = kind(Some(true), "floating");
+    let floating: Vec<&Window> = candidates
+        .iter()
+        .copied()
+        .filter(|window| window.floating && !window.fullscreen)
+        .collect();
     if !floating.is_empty() {
         return one_or_several(floating);
     }
     one_or_several(candidates)
 }
 
+pub struct WindowPlacement {
+    pub area: Rect,
+    pub shown_on_screen: bool,
+    pub on_screen: OnScreen,
+    pub output_area: Option<Rect>,
+    pub output: Option<String>,
+    pub workspace_layout: Option<String>,
+    pub drawn_over: Vec<Covering>,
+    pub title: Option<String>,
+}
+
+impl WindowPlacement {
+    pub fn geometry(&self) -> String {
+        format!(
+            "{},{} {}x{}",
+            self.area.x, self.area.y, self.area.width, self.area.height
+        )
+    }
+}
+
+pub fn window_placement(desktop: &Desktop, window_id: &str) -> Result<WindowPlacement> {
+    let window = desktop
+        .window(window_id)?
+        .ok_or_else(|| anyhow!("no window with id {window_id}"))?;
+    let area = window
+        .area
+        .ok_or_else(|| anyhow!("window {window_id} has no position or size"))?;
+    let outputs = desktop.outputs()?;
+    let on_screen = on_screen(window, outputs);
+    let workspace_layout = match window.workspace.as_deref() {
+        Some(workspace_id) => desktop.workspace_layout(workspace_id)?,
+        None => None,
+    };
+    Ok(WindowPlacement {
+        area,
+        shown_on_screen: on_screen.any_part_shown(),
+        on_screen,
+        output_area: output_area(outputs, window.output.as_deref()),
+        output: window.output.clone(),
+        workspace_layout,
+        drawn_over: things_drawn_over(window, desktop.windows()?, desktop.layers()?),
+        title: window.title.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{OnScreen, Under, on_screen, surface_under, things_drawn_over};
-    use serde_json::json;
+    use crate::desktop::{Desktop, LayerSurface, Output, Window};
+    use serde_json::{Value, json};
+
+    fn typed_windows(windows: &[Value]) -> Vec<Window> {
+        Desktop::from_listings(&[("windows", json!(windows))])
+            .windows()
+            .unwrap()
+            .to_vec()
+    }
+
+    fn typed_window(window: &Value) -> Window {
+        typed_windows(std::slice::from_ref(window)).remove(0)
+    }
+
+    fn typed_layers(layers: &[Value]) -> Vec<LayerSurface> {
+        Desktop::from_listings(&[("layers", json!(layers))])
+            .layers()
+            .unwrap()
+            .to_vec()
+    }
+
+    fn typed_outputs(outputs: &[Value]) -> Vec<Output> {
+        Desktop::from_listings(&[("outputs", json!(outputs))])
+            .outputs()
+            .unwrap()
+            .to_vec()
+    }
 
     fn placed(id: &str, x: i64, width: i64, floating: bool) -> serde_json::Value {
         json!({"id": id, "app_id": "kitty", "title": format!("{id} title"), "output": "DP-1",
@@ -321,7 +341,14 @@ mod tests {
     }
 
     fn under(x: i64, windows: &[serde_json::Value], layers: &[serde_json::Value]) -> Under {
-        surface_under(x, 100, windows, &outputs(), layers, false)
+        surface_under(
+            x,
+            100,
+            &typed_windows(windows),
+            &typed_outputs(&outputs()),
+            &typed_layers(layers),
+            false,
+        )
     }
 
     fn layer(namespace: &str, level: &str) -> serde_json::Value {
@@ -400,7 +427,14 @@ mod tests {
         let windows = [placed("tiled", 1920, 1800, false)];
 
         assert_eq!(
-            surface_under(2100, 100, &windows, &outputs(), &[], true),
+            surface_under(
+                2100,
+                100,
+                &typed_windows(&windows),
+                &typed_outputs(&outputs()),
+                &[],
+                true
+            ),
             Under::Surface("the workspace overview".to_owned())
         );
     }
@@ -426,28 +460,46 @@ mod tests {
     #[test]
     fn a_window_on_the_active_workspace_can_still_be_scrolled_out_of_view() {
         assert_eq!(
-            on_screen(&window(2000, true), &outputs()),
+            on_screen(
+                &typed_window(&window(2000, true)),
+                &typed_outputs(&outputs())
+            ),
             OnScreen::FullyInView
         );
         assert_eq!(
-            on_screen(&window(3500, true), &outputs()),
+            on_screen(
+                &typed_window(&window(3500, true)),
+                &typed_outputs(&outputs())
+            ),
             OnScreen::PartlyInView
         );
         assert_eq!(
-            on_screen(&window(4200, true), &outputs()),
+            on_screen(
+                &typed_window(&window(4200, true)),
+                &typed_outputs(&outputs())
+            ),
             OnScreen::ScrolledOutOfView
         );
         assert_eq!(
-            on_screen(&window(2000, false), &outputs()),
+            on_screen(
+                &typed_window(&window(2000, false)),
+                &typed_outputs(&outputs())
+            ),
             OnScreen::Hidden
         );
         let minimized = json!({"visible": true, "minimized": true});
-        assert_eq!(on_screen(&minimized, &outputs()), OnScreen::Hidden);
+        assert_eq!(
+            on_screen(&typed_window(&minimized), &typed_outputs(&outputs())),
+            OnScreen::Hidden
+        );
     }
 
     #[test]
     fn without_output_details_umbriels_visible_flag_decides() {
-        assert_eq!(on_screen(&window(9000, true), &[]), OnScreen::FullyInView);
+        assert_eq!(
+            on_screen(&typed_window(&window(9000, true)), &[]),
+            OnScreen::FullyInView
+        );
     }
 
     #[test]
@@ -462,7 +514,11 @@ mod tests {
         let wallpaper = json!({"layer": "background", "namespace": "wallpaper", "mapped": true,
                                "x": 1920, "y": 0, "w": 1920, "h": 1080});
 
-        let found = things_drawn_over(&target, &[], &[session_menu, toast, wallpaper]);
+        let found = things_drawn_over(
+            &typed_window(&target),
+            &[],
+            &typed_layers(&[session_menu, toast, wallpaper]),
+        );
 
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].hides_most_of_it && found[0].description.contains("session-menu"));
@@ -477,7 +533,11 @@ mod tests {
         let side_by_side = json!({"id": "s", "app_id": "kitty", "workspace": "DP-1:1",
                                   "visible": true, "x": 3783, "y": 40, "w": 50, "h": 600});
 
-        let found = things_drawn_over(&target, &[target.clone(), neighbour, side_by_side], &[]);
+        let found = things_drawn_over(
+            &typed_window(&target),
+            &typed_windows(&[target.clone(), neighbour, side_by_side]),
+            &[],
+        );
 
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
@@ -494,7 +554,11 @@ mod tests {
         let elsewhere = json!({"id": "e", "workspace": "DP-1:2", "floating": true,
                                "x": 2000, "y": 40, "w": 800, "h": 500});
 
-        let found = things_drawn_over(&target, &[target.clone(), floating, elsewhere], &[]);
+        let found = things_drawn_over(
+            &typed_window(&target),
+            &typed_windows(&[target.clone(), floating, elsewhere]),
+            &[],
+        );
 
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].hides_most_of_it && found[0].description.contains("pavucontrol"));

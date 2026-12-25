@@ -84,10 +84,10 @@ fn read_stream_line(line: &str) -> StreamLine {
     }
 }
 
-fn subscription_request() -> Value {
+fn subscription_request(families: &[Family]) -> Value {
     json!({
         "cmd": "subscribe",
-        "events": FOLLOWED.map(Family::event_name),
+        "events": families.iter().map(|family| family.event_name()).collect::<Vec<_>>(),
     })
 }
 
@@ -150,15 +150,15 @@ enum StreamEnd {
     Lost { received_events: bool },
 }
 
-fn subscribed_stream() -> anyhow::Result<UnixStream> {
+fn subscribed_stream(families: &[Family]) -> anyhow::Result<UnixStream> {
     let stream = crate::ipc::connect()?;
     let mut outgoing = stream.try_clone()?;
-    writeln!(outgoing, "{}", subscription_request())?;
+    writeln!(outgoing, "{}", subscription_request(families))?;
     Ok(stream)
 }
 
 fn follow_once(state: &LiveState) -> StreamEnd {
-    let Ok(stream) = subscribed_stream() else {
+    let Ok(stream) = subscribed_stream(&FOLLOWED) else {
         return StreamEnd::Lost {
             received_events: false,
         };
@@ -270,6 +270,17 @@ pub fn cached_overview_open() -> Option<bool> {
         .as_bool()
 }
 
+pub fn overview_asked_once() -> Option<bool> {
+    let stream = subscribed_stream(&[Family::Overview]).ok()?;
+    stream.set_read_timeout(Some(PROBE_REPLY_TIMEOUT)).ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    match read_stream_line(&line) {
+        StreamLine::Update(Family::Overview, data) => data.get("open")?.as_bool(),
+        _ => None,
+    }
+}
+
 pub fn pause_until_changed(longest: Duration) {
     match LIVE.get().filter(|state| state.is_live()) {
         Some(state) => state.wait_for_change(longest),
@@ -278,7 +289,7 @@ pub fn pause_until_changed(longest: Duration) {
 }
 
 pub fn probe() -> Result<(), String> {
-    let stream = subscribed_stream().map_err(|error| format!("{error:#}"))?;
+    let stream = subscribed_stream(&FOLLOWED).map_err(|error| format!("{error:#}"))?;
     stream
         .set_read_timeout(Some(PROBE_REPLY_TIMEOUT))
         .map_err(|error| error.to_string())?;
@@ -309,7 +320,7 @@ mod tests {
     #[test]
     fn the_subscription_asks_for_the_families_tools_read() {
         assert_eq!(
-            subscription_request(),
+            subscription_request(&super::FOLLOWED),
             json!({"cmd": "subscribe", "events": ["windows", "workspaces", "layers", "outputs", "overview"]})
         );
     }

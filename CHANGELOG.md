@@ -99,6 +99,15 @@
 
 ### Fixed
 
+- The virtual pointer measures the desktop on every move instead of once at start, so absolute
+  pointer positions stay right after a monitor is plugged in, removed or rescaled.
+- A monitor's `enabled` flag means the same everywhere: a disabled monitor is left out of the
+  pointer's reach, whole-screen captures, capture handles, the capture choices and the config
+  safety check alike, and a missing flag (older Umbriel) means enabled. A capture handle whose
+  monitor was disabled is refused.
+- `run_action` no longer misses an effect that lands immediately: the state before the action is
+  read before it is sent.
+
 - When `WAYLAND_DISPLAY` is not set, the server finds the display from Umbriel's socket in
   `$XDG_RUNTIME_DIR`, so input, screenshot and clipboard tools work in a server started before
   the session variables existed.

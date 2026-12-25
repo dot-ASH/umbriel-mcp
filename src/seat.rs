@@ -1,8 +1,6 @@
+use crate::desktop::{Desktop, LayerSurface, Output, Window};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionLock {
@@ -35,26 +33,14 @@ pub enum KeyboardHolder {
     },
     LockScreen,
     Nobody,
+    Unknown(String),
 }
 
-fn text_field(entry: &Value, key: &str) -> String {
-    entry
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn is_true(entry: &Value, key: &str) -> bool {
-    entry.get(key).and_then(Value::as_bool) == Some(true)
-}
-
-fn window_holder(window: &Value) -> Option<KeyboardHolder> {
-    let id = window.get("id")?.as_str()?.to_owned();
-    Some(KeyboardHolder::Window {
-        id,
-        app_id: text_field(window, "app_id"),
-        title: text_field(window, "title"),
+fn window_holder(window: &Window) -> Option<KeyboardHolder> {
+    (!window.id.is_empty()).then(|| KeyboardHolder::Window {
+        id: window.id.clone(),
+        app_id: window.app_id.clone().unwrap_or_default(),
+        title: window.title.clone().unwrap_or_default(),
     })
 }
 
@@ -78,6 +64,9 @@ impl KeyboardHolder {
             }
             KeyboardHolder::LockScreen => "the lock screen".to_owned(),
             KeyboardHolder::Nobody => "nothing".to_owned(),
+            KeyboardHolder::Unknown(reason) => {
+                format!("something umbriel-mcp could not tell, because {reason}")
+            }
         }
     }
 
@@ -97,7 +86,9 @@ impl KeyboardHolder {
                 "no window or layer surface holds the keyboard, which usually means the screen \
                  is locked",
             ),
-            KeyboardHolder::Window { .. } | KeyboardHolder::Layer { .. } => None,
+            KeyboardHolder::Window { .. }
+            | KeyboardHolder::Layer { .. }
+            | KeyboardHolder::Unknown(_) => None,
         }
     }
 
@@ -116,34 +107,32 @@ impl KeyboardHolder {
             }
             KeyboardHolder::LockScreen => json!({"kind": "lock_screen"}),
             KeyboardHolder::Nobody => json!({"kind": "none"}),
+            KeyboardHolder::Unknown(reason) => json!({"kind": "unknown", "reason": reason}),
         }
     }
 }
 
 pub fn keyboard_holder(
     lock: SessionLock,
-    windows: &[Value],
-    layers: &[Value],
-    remembered_focus: impl FnOnce() -> Option<Value>,
+    windows: &[Window],
+    layers: &[LayerSurface],
+    remembered_focus: impl FnOnce() -> Option<Window>,
 ) -> KeyboardHolder {
     if lock == SessionLock::Locked {
         return KeyboardHolder::LockScreen;
     }
-    let focused_layer = layers
-        .iter()
-        .find(|layer| is_true(layer, "focused") && layer.get("mapped") != Some(&json!(false)));
-    if let Some(layer) = focused_layer {
+    if let Some(layer) = layers.iter().find(|layer| layer.focused && layer.mapped) {
         return KeyboardHolder::Layer {
-            namespace: text_field(layer, "namespace"),
-            output: text_field(layer, "output"),
-            exclusive: takes_keyboard_exclusively(layer),
+            namespace: layer.namespace.clone().unwrap_or_default(),
+            output: layer.output.clone().unwrap_or_default(),
+            exclusive: layer.takes_keyboard_exclusively,
         };
     }
-    let umbriel_reports_activation = windows.iter().any(|window| window.get("active").is_some());
+    let umbriel_reports_activation = windows.iter().any(|window| window.active.is_some());
     let holder = if umbriel_reports_activation {
         windows
             .iter()
-            .find(|window| is_true(window, "active"))
+            .find(|window| window.active == Some(true))
             .and_then(window_holder)
     } else {
         remembered_focus().as_ref().and_then(window_holder)
@@ -181,38 +170,40 @@ pub fn session_lock() -> SessionLock {
 }
 
 pub fn keyboard_holder_now() -> KeyboardHolder {
-    keyboard_holder_given(session_lock())
+    keyboard_holder_on(&Desktop::fresh(), session_lock())
 }
 
-fn keyboard_holder_given(lock: SessionLock) -> KeyboardHolder {
-    let windows = crate::ipc::windows().unwrap_or_default();
-    let layers = crate::ipc::listed("layers");
-    keyboard_holder(lock, &windows, &layers, || {
-        crate::ipc::focused_window().ok()
-    })
+fn keyboard_holder_on(desktop: &Desktop, lock: SessionLock) -> KeyboardHolder {
+    if lock == SessionLock::Locked {
+        return KeyboardHolder::LockScreen;
+    }
+    match (desktop.windows(), desktop.layers()) {
+        (Ok(windows), Ok(layers)) => keyboard_holder(lock, windows, layers, || {
+            desktop.focused_window().ok().flatten()
+        }),
+        (Err(error), _) | (_, Err(error)) => KeyboardHolder::Unknown(format!("{error:#}")),
+    }
 }
 
-fn takes_keyboard_exclusively(layer: &Value) -> bool {
-    layer.get("keyboard_interactivity").and_then(Value::as_str) == Some("exclusive")
-}
-
-fn exclusive_keyboard_layers(layers: &[Value]) -> Vec<Value> {
+fn exclusive_keyboard_layers(layers: &[LayerSurface]) -> Vec<&LayerSurface> {
     layers
         .iter()
-        .filter(|layer| {
-            takes_keyboard_exclusively(layer) && layer.get("mapped") != Some(&json!(false))
-        })
+        .filter(|layer| layer.takes_keyboard_exclusively && layer.mapped)
+        .collect()
+}
+
+fn exclusive_keyboard_layer_facts(layers: &[LayerSurface]) -> Vec<Value> {
+    exclusive_keyboard_layers(layers)
+        .into_iter()
         .map(|layer| {
             json!({
-                "namespace": text_field(layer, "namespace"),
-                "layer": text_field(layer, "layer"),
-                "output": text_field(layer, "output"),
+                "namespace": layer.namespace.clone().unwrap_or_default(),
+                "layer": layer.level.clone().unwrap_or_default(),
+                "output": layer.output.clone().unwrap_or_default(),
             })
         })
         .collect()
 }
-
-const OVERVIEW_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputBlock {
@@ -231,7 +222,11 @@ impl InputBlock {
     }
 }
 
-pub fn input_block(lock: SessionLock, overview_open: Option<bool>, layers: &[Value]) -> InputBlock {
+pub fn input_block(
+    lock: SessionLock,
+    overview_open: Option<bool>,
+    layers: &[LayerSurface],
+) -> InputBlock {
     let mut notes = Vec::new();
     if overview_open == Some(true) {
         notes.push(
@@ -241,15 +236,15 @@ pub fn input_block(lock: SessionLock, overview_open: Option<bool>, layers: &[Val
         );
     }
     for layer in exclusive_keyboard_layers(layers) {
-        let output = text_field(&layer, "output");
-        let on_output = if output.is_empty() {
-            String::new()
-        } else {
-            format!(" on {output}")
-        };
+        let on_output = layer
+            .output
+            .as_deref()
+            .filter(|output| !output.is_empty())
+            .map(|output| format!(" on {output}"))
+            .unwrap_or_default();
         notes.push(format!(
             "the layer surface \"{}\"{on_output} holds the keyboard exclusively, so keys go to it",
-            text_field(&layer, "namespace")
+            layer.namespace.as_deref().unwrap_or_default()
         ));
     }
     InputBlock {
@@ -262,11 +257,11 @@ pub enum Watched<'a> {
     Area,
     Window {
         id: &'a str,
-        entry: Option<&'a Value>,
+        entry: Option<&'a Window>,
     },
 }
 
-pub fn why_nothing_changed(block: &InputBlock, watched: Watched, outputs: &[Value]) -> String {
+pub fn why_nothing_changed(block: &InputBlock, watched: Watched, outputs: &[Output]) -> String {
     if block.locked {
         return "the session is locked, so the screen shows the lock screen".to_owned();
     }
@@ -274,8 +269,8 @@ pub fn why_nothing_changed(block: &InputBlock, watched: Watched, outputs: &[Valu
         let Some(window) = entry else {
             return format!("window {id} has closed");
         };
-        let name = crate::placement::describe_window(window);
-        if window.get("minimized").and_then(Value::as_bool) == Some(true) {
+        let name = window.describe();
+        if window.minimized {
             return format!("{name} is minimized, so it is not drawn");
         }
         if crate::placement::on_screen(window, outputs) == crate::placement::OnScreen::Hidden {
@@ -294,39 +289,12 @@ pub fn why_nothing_changed(block: &InputBlock, watched: Watched, outputs: &[Valu
 }
 
 pub fn input_block_now() -> InputBlock {
+    let desktop = Desktop::fresh();
     input_block(
         session_lock(),
-        overview_open(),
-        &crate::ipc::listed("layers"),
+        desktop.overview_open(),
+        desktop.layers().unwrap_or_default(),
     )
-}
-
-pub fn overview_is_open() -> bool {
-    overview_open() == Some(true)
-}
-
-pub fn overview_open() -> Option<bool> {
-    crate::live_state::cached_overview_open().or_else(overview_open_asked_once)
-}
-
-fn overview_open_asked_once() -> Option<bool> {
-    let path = crate::ipc::socket_path().ok()?;
-    let stream = UnixStream::connect(path).ok()?;
-    stream.set_read_timeout(Some(OVERVIEW_REPLY_TIMEOUT)).ok()?;
-    let mut outgoing = stream.try_clone().ok()?;
-    writeln!(
-        outgoing,
-        "{}",
-        json!({"cmd": "subscribe", "events": ["overview"]})
-    )
-    .ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    let event: Value = serde_json::from_str(&line).ok()?;
-    if event.get("event").and_then(Value::as_str) != Some("overview") {
-        return None;
-    }
-    event.get("data")?.get("open")?.as_bool()
 }
 
 fn focus_follows_mouse(config_text: &str) -> Option<bool> {
@@ -355,13 +323,14 @@ pub const NOT_REPORTED_BY_UMBRIEL: &[&str] = &[
 
 pub fn input_state() -> Value {
     let lock = session_lock();
-    let layers = crate::ipc::listed("layers");
-    let holder = keyboard_holder_given(lock);
+    let desktop = Desktop::fresh();
+    let holder = keyboard_holder_on(&desktop, lock);
     json!({
         "session_locked": lock.as_json(),
         "keyboard_focus": holder.as_json(),
-        "exclusive_keyboard_layers": exclusive_keyboard_layers(&layers),
-        "overview_open": overview_open(),
+        "exclusive_keyboard_layers":
+            exclusive_keyboard_layer_facts(desktop.layers().unwrap_or_default()),
+        "overview_open": desktop.overview_open(),
         "focus_follows_mouse": focus_follows_mouse_in_user_config(),
         "not_reported_by_umbriel": NOT_REPORTED_BY_UMBRIEL,
     })
@@ -370,24 +339,43 @@ pub fn input_state() -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardHolder, SessionLock, exclusive_keyboard_layers, focus_follows_mouse,
+        KeyboardHolder, SessionLock, exclusive_keyboard_layer_facts, focus_follows_mouse,
         keyboard_holder, parse_locked_hint,
     };
-    use serde_json::json;
+    use crate::desktop::{Desktop, LayerSurface, Window};
+    use serde_json::{Value, json};
 
-    fn windows() -> Vec<serde_json::Value> {
-        vec![
+    fn typed_windows(windows: &[Value]) -> Vec<Window> {
+        Desktop::from_listings(&[("windows", json!(windows))])
+            .windows()
+            .unwrap()
+            .to_vec()
+    }
+
+    fn typed_window(window: Value) -> Window {
+        typed_windows(&[window]).remove(0)
+    }
+
+    fn typed_layers(layers: &[Value]) -> Vec<LayerSurface> {
+        Desktop::from_listings(&[("layers", json!(layers))])
+            .layers()
+            .unwrap()
+            .to_vec()
+    }
+
+    fn windows() -> Vec<Window> {
+        typed_windows(&[
             json!({"id": "librewolf", "app_id": "librewolf", "title": "Penpot",
                    "active": false, "focused": true}),
             json!({"id": "rose", "app_id": "blue-rose", "title": "Blue Rose",
                    "active": true, "focused": false}),
-        ]
+        ])
     }
 
     #[test]
     fn the_window_umbriel_marks_active_holds_the_keyboard_not_the_remembered_one() {
         let holder = keyboard_holder(SessionLock::Unlocked, &windows(), &[], || {
-            Some(json!({"id": "librewolf"}))
+            Some(typed_window(json!({"id": "librewolf"})))
         });
         assert_eq!(holder.window_id(), Some("rose"));
     }
@@ -395,8 +383,8 @@ mod tests {
     #[test]
     fn when_no_window_is_active_nobody_holds_the_keyboard_even_if_one_is_remembered() {
         let inactive = vec![json!({"id": "librewolf", "active": false, "focused": true})];
-        let holder = keyboard_holder(SessionLock::Unknown, &inactive, &[], || {
-            Some(json!({"id": "librewolf"}))
+        let holder = keyboard_holder(SessionLock::Unknown, &typed_windows(&inactive), &[], || {
+            Some(typed_window(json!({"id": "librewolf"})))
         });
         assert_eq!(holder, KeyboardHolder::Nobody);
         assert!(holder.why_nothing_else_can_take_it().is_some());
@@ -413,7 +401,12 @@ mod tests {
     fn a_focused_layer_surface_holds_the_keyboard_before_any_window() {
         let launcher = json!({"namespace": "launcher", "output": "DP-1", "mapped": true,
                               "focused": true, "keyboard_interactivity": "exclusive"});
-        let holder = keyboard_holder(SessionLock::Unlocked, &windows(), &[launcher], || None);
+        let holder = keyboard_holder(
+            SessionLock::Unlocked,
+            &windows(),
+            &typed_layers(&[launcher]),
+            || None,
+        );
         assert_eq!(
             holder,
             KeyboardHolder::Layer {
@@ -429,7 +422,12 @@ mod tests {
     fn a_layer_that_took_the_keyboard_on_demand_does_not_block_focusing_a_window() {
         let bar = json!({"namespace": "bar", "output": "DP-1", "mapped": true,
                          "focused": true, "keyboard_interactivity": "on_demand"});
-        let holder = keyboard_holder(SessionLock::Unlocked, &windows(), &[bar], || None);
+        let holder = keyboard_holder(
+            SessionLock::Unlocked,
+            &windows(),
+            &typed_layers(&[bar]),
+            || None,
+        );
         assert!(holder.describe().contains("bar"));
         assert!(holder.why_nothing_else_can_take_it().is_none());
     }
@@ -437,8 +435,8 @@ mod tests {
     #[test]
     fn an_umbriel_without_activation_fields_falls_back_to_its_focused_window() {
         let older = vec![json!({"id": "a"}), json!({"id": "b"})];
-        let holder = keyboard_holder(SessionLock::Unknown, &older, &[], || {
-            Some(json!({"id": "b", "app_id": "kitty"}))
+        let holder = keyboard_holder(SessionLock::Unknown, &typed_windows(&older), &[], || {
+            Some(typed_window(json!({"id": "b", "app_id": "kitty"})))
         });
         assert_eq!(holder.window_id(), Some("b"));
     }
@@ -470,7 +468,7 @@ mod tests {
             json!({"namespace": "closed-menu", "layer": "overlay", "output": "DP-1",
                    "keyboard_interactivity": "exclusive", "mapped": false}),
         ];
-        let listed = exclusive_keyboard_layers(&layers);
+        let listed = exclusive_keyboard_layer_facts(&typed_layers(&layers));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["namespace"], "session-menu");
     }
@@ -496,7 +494,11 @@ mod tests {
                                          "keyboard_interactivity": "exclusive", "mapped": true}),
         ];
 
-        let block = super::input_block(super::SessionLock::Unlocked, Some(true), &layers);
+        let block = super::input_block(
+            super::SessionLock::Unlocked,
+            Some(true),
+            &typed_layers(&layers),
+        );
 
         assert!(!block.locked);
         assert_eq!(block.refusal("nothing was typed"), None);
@@ -520,7 +522,9 @@ mod tests {
     #[test]
     fn a_quiet_wait_blames_the_lock_first() {
         let block = super::input_block(super::SessionLock::Locked, Some(false), &[]);
-        let window = json!({"id": "a", "app_id": "kitty", "title": "shell", "minimized": true});
+        let window = typed_window(
+            json!({"id": "a", "app_id": "kitty", "title": "shell", "minimized": true}),
+        );
 
         assert_eq!(
             super::why_nothing_changed(
@@ -538,8 +542,11 @@ mod tests {
     #[test]
     fn a_quiet_wait_on_a_window_says_if_it_is_minimized_hidden_or_gone() {
         let clear = super::InputBlock::default();
-        let minimized = json!({"id": "a", "app_id": "kitty", "title": "shell", "minimized": true});
-        let hidden = json!({"id": "a", "app_id": "kitty", "title": "shell", "visible": false});
+        let minimized = typed_window(
+            json!({"id": "a", "app_id": "kitty", "title": "shell", "minimized": true}),
+        );
+        let hidden =
+            typed_window(json!({"id": "a", "app_id": "kitty", "title": "shell", "visible": false}));
 
         assert_eq!(
             super::why_nothing_changed(
@@ -595,11 +602,37 @@ mod tests {
         let layers = [serde_json::json!({"namespace": "menu", "layer": "overlay",
                                          "keyboard_interactivity": "exclusive", "mapped": true})];
 
-        let block = super::input_block(super::SessionLock::Unlocked, Some(false), &layers);
+        let block = super::input_block(
+            super::SessionLock::Unlocked,
+            Some(false),
+            &typed_layers(&layers),
+        );
 
         assert_eq!(
             block.notes,
             ["the layer surface \"menu\" holds the keyboard exclusively, so keys go to it"]
+        );
+    }
+
+    #[test]
+    fn when_umbriel_s_windows_cannot_be_read_the_keyboard_holder_is_unknown_not_nobody() {
+        let unreadable = Desktop::from_listings(&[("windows", json!({"not": "a list"}))]);
+
+        let holder = super::keyboard_holder_on(&unreadable, SessionLock::Unlocked);
+
+        assert!(
+            matches!(&holder, KeyboardHolder::Unknown(reason) if reason.contains("windows")),
+            "{holder:?}"
+        );
+        assert_eq!(holder.window_id(), None);
+        assert!(
+            holder.describe().contains("could not tell"),
+            "{}",
+            holder.describe()
+        );
+        assert_eq!(
+            super::keyboard_holder_on(&unreadable, SessionLock::Locked),
+            KeyboardHolder::LockScreen
         );
     }
 }

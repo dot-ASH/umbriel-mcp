@@ -334,3 +334,20 @@ fn a_raw_action_naming_a_workspace_that_does_not_exist_is_refused_before_sending
     );
     assert!(sent_actions(&fake).is_empty());
 }
+
+#[test]
+fn a_raw_action_whose_effect_lands_at_once_is_reported_as_a_change() {
+    let fake = desktop();
+    fake.when_action(
+        "workspace-toggle-show-desktop",
+        vec![("windows", json!({"ok": [window("DP-1:2", true)]}))],
+    );
+    let mut server = McpProcess::start(&fake.path);
+
+    let text = server.call_text(
+        "run_action",
+        json!({"action": "workspace-toggle-show-desktop"}),
+    );
+
+    assert_eq!(text, "sent workspace-toggle-show-desktop: windows changed");
+}

@@ -1,5 +1,5 @@
+use crate::desktop::{Desktop, Window};
 use crate::workspaces::Workspace;
-use serde_json::Value;
 use std::time::Duration;
 
 pub const ACTION_WAIT: Duration = Duration::from_secs(1);
@@ -7,74 +7,45 @@ pub const CLOSING_WAIT: Duration = Duration::from_secs(3);
 
 const RECHECK_EVERY: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Debug, Default)]
-pub struct Seen {
-    pub windows: Vec<Value>,
-    pub workspaces: Vec<Workspace>,
-    pub overview_open: Option<bool>,
-}
-
-impl Seen {
-    pub fn asked() -> Seen {
-        Seen::read_with(crate::ipc::query)
-    }
-
-    fn read_with(source: impl Fn(&str) -> anyhow::Result<Value>) -> Seen {
-        let listed = |command: &str| {
-            source(command)
-                .ok()
-                .and_then(|listing| listing.as_array().cloned())
-                .unwrap_or_default()
-        };
-        Seen {
-            windows: listed("windows"),
-            workspaces: crate::workspaces::from_listing(&listed("workspaces")),
-            overview_open: crate::seat::overview_open(),
-        }
-    }
-
-    pub fn window(&self, window_id: &str) -> Option<&Value> {
-        crate::placement::window_by_id(&self.windows, window_id)
-    }
-
-    pub fn window_ids(&self) -> Vec<String> {
-        self.windows
-            .iter()
-            .filter_map(|window| window.get("id").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect()
-    }
-
-    pub fn flag(&self, window_id: &str, flag: &str) -> Option<bool> {
-        self.window(window_id)?.get(flag)?.as_bool()
-    }
-
-    pub fn size(&self, window_id: &str) -> Option<(i64, i64)> {
-        let window = self.window(window_id)?;
-        Some((window.get("w")?.as_i64()?, window.get("h")?.as_i64()?))
-    }
-
-    fn workspace(&self, id: &str) -> Option<&Workspace> {
-        self.workspaces.iter().find(|workspace| workspace.id == id)
-    }
-
-    pub fn focused_workspace(&self) -> Option<&Workspace> {
-        self.workspaces.iter().find(|workspace| workspace.focused)
-    }
-}
-
-pub fn wait_until(longest: Duration, settled: impl Fn(&Seen) -> bool) -> (bool, Seen) {
+pub fn wait_until(longest: Duration, settled: impl Fn(&Desktop) -> bool) -> (bool, Desktop) {
     let deadline = std::time::Instant::now() + longest;
     loop {
-        let seen = Seen::asked();
-        if settled(&seen) {
-            return (true, seen);
+        let desktop = Desktop::fresh();
+        if settled(&desktop) {
+            return (true, desktop);
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            return (false, seen);
+            return (false, desktop);
         }
         crate::live_state::pause_until_changed(left.min(RECHECK_EVERY));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFlag {
+    Floating,
+    Fullscreen,
+}
+
+impl WindowFlag {
+    pub fn of(self, window: &Window) -> bool {
+        match self {
+            WindowFlag::Floating => window.floating,
+            WindowFlag::Fullscreen => window.fullscreen,
+        }
+    }
+
+    fn word(self, set: bool) -> String {
+        let name = match self {
+            WindowFlag::Floating => "floating",
+            WindowFlag::Fullscreen => "fullscreen",
+        };
+        if set {
+            name.to_owned()
+        } else {
+            format!("not {name}")
+        }
     }
 }
 
@@ -89,7 +60,7 @@ pub enum Expectation {
     },
     WindowFlagFlipped {
         window_id: String,
-        flag: &'static str,
+        flag: WindowFlag,
         was: bool,
     },
     WindowResized {
@@ -114,9 +85,35 @@ fn canonical_layout(layout: &str) -> &str {
     }
 }
 
-fn window_name(seen: &Seen, window_id: &str) -> String {
-    seen.window(window_id)
-        .map(crate::placement::describe_window)
+fn window<'a>(desktop: &'a Desktop, window_id: &str) -> Option<&'a Window> {
+    desktop.window(window_id).ok().flatten()
+}
+
+fn workspace<'a>(desktop: &'a Desktop, id: &str) -> Option<&'a Workspace> {
+    desktop
+        .workspaces()
+        .ok()?
+        .iter()
+        .find(|workspace| workspace.id == id)
+}
+
+pub fn size(window: &Window) -> Option<(i64, i64)> {
+    window.area.map(|area| (area.width, area.height))
+}
+
+pub fn window_ids(desktop: &Desktop) -> Vec<String> {
+    desktop
+        .windows()
+        .unwrap_or_default()
+        .iter()
+        .filter(|window| !window.id.is_empty())
+        .map(|window| window.id.clone())
+        .collect()
+}
+
+fn window_name(desktop: &Desktop, window_id: &str) -> String {
+    window(desktop, window_id)
+        .map(Window::describe)
         .unwrap_or_else(|| format!("window {window_id}"))
 }
 
@@ -132,40 +129,36 @@ impl Expectation {
         }
     }
 
-    pub fn met(&self, seen: &Seen) -> bool {
+    pub fn met(&self, desktop: &Desktop) -> bool {
         match self {
-            Expectation::WorkspaceShown { workspace: target } => seen
-                .workspace(&target.id)
-                .is_some_and(|workspace| workspace.active),
+            Expectation::WorkspaceShown { workspace: target } => {
+                workspace(desktop, &target.id).is_some_and(|workspace| workspace.active)
+            }
             Expectation::WindowOnWorkspace {
                 window_id,
                 workspace: target,
-            } => {
-                seen.window(window_id)
-                    .and_then(|window| window.get("workspace"))
-                    .and_then(Value::as_str)
-                    == Some(target.id.as_str())
-            }
+            } => window(desktop, window_id)
+                .is_some_and(|window| window.workspace.as_deref() == Some(target.id.as_str())),
             Expectation::WindowFlagFlipped {
                 window_id,
-                flag: name,
+                flag,
                 was,
-            } => seen.flag(window_id, name).is_some_and(|now| now != *was),
-            Expectation::WindowResized { window_id, was } => {
-                seen.size(window_id).is_some_and(|now| now != *was)
-            }
+            } => window(desktop, window_id).is_some_and(|window| flag.of(window) != *was),
+            Expectation::WindowResized { window_id, was } => window(desktop, window_id)
+                .and_then(size)
+                .is_some_and(|now| now != *was),
             Expectation::LayoutIs {
                 workspace: target,
                 layout,
-            } => seen.workspace(&target.id).is_some_and(|workspace| {
+            } => workspace(desktop, &target.id).is_some_and(|workspace| {
                 canonical_layout(&workspace.layout) == canonical_layout(layout)
             }),
-            Expectation::OverviewOpen(wanted) => seen.overview_open == Some(*wanted),
-            Expectation::WindowGone { window_id, .. } => seen.window(window_id).is_none(),
+            Expectation::OverviewOpen(wanted) => desktop.overview_open() == Some(*wanted),
+            Expectation::WindowGone { window_id, .. } => window(desktop, window_id).is_none(),
         }
     }
 
-    pub fn success(&self, seen: &Seen) -> String {
+    pub fn success(&self, desktop: &Desktop) -> String {
         match self {
             Expectation::WorkspaceShown { workspace } => format!(
                 "switched: {} is now shown on {}",
@@ -177,7 +170,7 @@ impl Expectation {
                 workspace,
             } => format!(
                 "moved: {} is now on {}",
-                window_name(seen, window_id),
+                window_name(desktop, window_id),
                 workspace.describe()
             ),
             Expectation::WindowFlagFlipped {
@@ -186,14 +179,14 @@ impl Expectation {
                 was,
             } => format!(
                 "toggled: {} is now {}",
-                window_name(seen, window_id),
-                flag_word(flag, !was)
+                window_name(desktop, window_id),
+                flag.word(!was)
             ),
             Expectation::WindowResized { window_id, was } => {
-                let (width, height) = seen.size(window_id).unwrap_or(*was);
+                let (width, height) = window(desktop, window_id).and_then(size).unwrap_or(*was);
                 format!(
                     "resized: {} is now {width}x{height} (was {}x{})",
-                    window_name(seen, window_id),
+                    window_name(desktop, window_id),
                     was.0,
                     was.1
                 )
@@ -215,8 +208,8 @@ impl Expectation {
         }
     }
 
-    pub fn already(&self, seen: &Seen) -> Option<String> {
-        if !self.met(seen) {
+    pub fn already(&self, desktop: &Desktop) -> Option<String> {
+        if !self.met(desktop) {
             return None;
         }
         match self {
@@ -230,7 +223,7 @@ impl Expectation {
                 workspace,
             } => Some(format!(
                 "nothing to do: {} is already on {}",
-                window_name(seen, window_id),
+                window_name(desktop, window_id),
                 workspace.describe()
             )),
             Expectation::LayoutIs { workspace, layout } => Some(format!(
@@ -242,7 +235,7 @@ impl Expectation {
         }
     }
 
-    pub fn answered_instead(&self, seen: &Seen) -> Option<String> {
+    pub fn answered_instead(&self, desktop: &Desktop) -> Option<String> {
         let Expectation::WindowGone {
             window_id,
             windows_before,
@@ -250,16 +243,16 @@ impl Expectation {
         else {
             return None;
         };
-        let dialog = dialog_it_opened(seen, window_id, windows_before)?;
+        let dialog = dialog_it_opened(desktop, window_id, windows_before)?;
         Some(format!(
             "still open: {} is asking \"{}\" (dialog window {})",
-            text(dialog, "app_id").unwrap_or("the app"),
-            text(dialog, "title").unwrap_or_default(),
-            text(dialog, "id").unwrap_or_default()
+            dialog.app_id.as_deref().unwrap_or("the app"),
+            dialog.title.as_deref().unwrap_or_default(),
+            dialog.id
         ))
     }
 
-    pub fn no_effect(&self, seen: &Seen) -> String {
+    pub fn no_effect(&self, desktop: &Desktop) -> String {
         let after = waited(self.wait());
         match self {
             Expectation::WorkspaceShown { workspace } => format!(
@@ -270,14 +263,10 @@ impl Expectation {
             Expectation::WindowOnWorkspace {
                 window_id,
                 workspace,
-            } => match seen
-                .window(window_id)
-                .and_then(|window| window.get("workspace"))
-                .and_then(Value::as_str)
-            {
+            } => match window(desktop, window_id).and_then(|window| window.workspace.as_deref()) {
                 Some(now_on) => format!(
                     "unchanged: {} is still on {now_on} after {after}, not on {}",
-                    window_name(seen, window_id),
+                    window_name(desktop, window_id),
                     workspace.describe()
                 ),
                 None => format!("window {window_id} is gone, so it was not moved"),
@@ -288,20 +277,20 @@ impl Expectation {
                 was,
             } => format!(
                 "unchanged: {} is still {} after {after}",
-                window_name(seen, window_id),
-                flag_word(flag, *was)
+                window_name(desktop, window_id),
+                flag.word(*was)
             ),
             Expectation::WindowResized { window_id, was } => format!(
                 "unchanged: {} is still {}x{} after {after}; it may be at its smallest or largest \
                  size, or its layout may not let that edge move",
-                window_name(seen, window_id),
+                window_name(desktop, window_id),
                 was.0,
                 was.1
             ),
             Expectation::LayoutIs { workspace, layout } => format!(
                 "unchanged: {} still uses {} after {after}, not {}",
                 workspace.describe(),
-                seen.workspace(&workspace.id)
+                self::workspace(desktop, &workspace.id)
                     .map(|now| now.layout.as_str())
                     .unwrap_or("an unknown layout"),
                 canonical_layout(layout)
@@ -312,43 +301,33 @@ impl Expectation {
             ),
             Expectation::WindowGone { window_id, .. } => format!(
                 "unchanged: {} is still open after {after}",
-                window_name(seen, window_id)
+                window_name(desktop, window_id)
             ),
         }
     }
 }
 
-fn text<'a>(entry: &'a Value, key: &str) -> Option<&'a str> {
-    entry.get(key).and_then(Value::as_str)
-}
-
 fn dialog_it_opened<'a>(
-    seen: &'a Seen,
+    desktop: &'a Desktop,
     window_id: &str,
     windows_before: &[String],
-) -> Option<&'a Value> {
-    let closing = seen.window(window_id)?;
-    let same_owner = |other: &Value| match (closing.get("pid"), other.get("pid")) {
+) -> Option<&'a Window> {
+    let closing = window(desktop, window_id)?;
+    let same_owner = |other: &Window| match (closing.pid, other.pid) {
         (Some(pid), Some(other_pid)) => pid == other_pid,
-        _ => text(closing, "app_id").is_some() && text(closing, "app_id") == text(other, "app_id"),
+        _ => closing.app_id.is_some() && closing.app_id == other.app_id,
     };
-    seen.windows.iter().find(|other| {
-        text(other, "id").is_some_and(|id| !windows_before.iter().any(|before| before == id))
+    desktop.windows().ok()?.iter().find(|other| {
+        !other.id.is_empty()
+            && !windows_before.iter().any(|before| before == &other.id)
             && same_owner(other)
     })
 }
 
-fn flag_word(flag: &str, set: bool) -> String {
-    if set {
-        flag.to_owned()
-    } else {
-        format!("not {flag}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Expectation, Seen};
+    use super::{Expectation, WindowFlag};
+    use crate::desktop::Desktop;
     use crate::workspaces::Workspace;
     use serde_json::{Value, json};
     use std::time::Duration;
@@ -371,27 +350,42 @@ mod tests {
 
     fn window(workspace: &str, floating: bool, w: i64) -> Value {
         json!({"id": "a", "app_id": "kitty", "title": "shell", "workspace": workspace,
-               "floating": floating, "fullscreen": false, "w": w, "h": 600})
+               "floating": floating, "fullscreen": false, "x": 0, "y": 0, "w": w, "h": 600})
     }
 
-    fn seen(windows: Vec<Value>, workspaces: Vec<Workspace>) -> Seen {
-        Seen {
-            windows,
-            workspaces,
-            overview_open: Some(false),
-        }
+    fn listed_workspace(workspace: &Workspace) -> Value {
+        json!({"id": workspace.id, "name": workspace.name, "index": workspace.index,
+               "output": workspace.output, "layout": workspace.layout,
+               "active": workspace.active, "focused": workspace.focused})
+    }
+
+    fn desktop_with_overview(
+        windows: Vec<Value>,
+        workspaces: Vec<Workspace>,
+        overview_open: bool,
+    ) -> Desktop {
+        let workspaces: Vec<Value> = workspaces.iter().map(listed_workspace).collect();
+        Desktop::from_listings(&[
+            ("windows", json!(windows)),
+            ("workspaces", json!(workspaces)),
+            ("overview", json!({"open": overview_open})),
+        ])
+    }
+
+    fn desktop_with(windows: Vec<Value>, workspaces: Vec<Workspace>) -> Desktop {
+        desktop_with_overview(windows, workspaces, false)
     }
 
     #[test]
-    fn a_switch_is_done_when_the_workspace_is_shown_on_its_monitor() {
+    fn a_switch_is_done_when_the_workspace_is_shown_on_its_output() {
         let (target, _) = workspace("DP-1:9", 4, false, "dwindle");
         let expectation = Expectation::WorkspaceShown {
             workspace: target.clone(),
         };
-        let before = seen(vec![], vec![target.clone()]);
+        let before = desktop_with(vec![], vec![target.clone()]);
         let mut shown = target.clone();
         shown.active = true;
-        let after = seen(vec![], vec![shown]);
+        let after = desktop_with(vec![], vec![shown]);
 
         assert!(!expectation.met(&before));
         assert!(expectation.met(&after));
@@ -413,8 +407,8 @@ mod tests {
             workspace: target,
         };
 
-        let stayed = seen(vec![window("DP-1:2", false, 800)], vec![]);
-        let moved = seen(vec![window("DP-1:9", false, 800)], vec![]);
+        let stayed = desktop_with(vec![window("DP-1:2", false, 800)], vec![]);
+        let moved = desktop_with(vec![window("DP-1:9", false, 800)], vec![]);
 
         assert!(!expectation.met(&stayed));
         assert!(expectation.met(&moved));
@@ -432,18 +426,18 @@ mod tests {
     fn a_toggle_is_done_when_the_flag_flips() {
         let expectation = Expectation::WindowFlagFlipped {
             window_id: "a".to_owned(),
-            flag: "floating",
+            flag: WindowFlag::Floating,
             was: false,
         };
 
-        assert!(!expectation.met(&seen(vec![window("DP-1:2", false, 800)], vec![])));
-        assert!(expectation.met(&seen(vec![window("DP-1:2", true, 800)], vec![])));
+        assert!(!expectation.met(&desktop_with(vec![window("DP-1:2", false, 800)], vec![])));
+        assert!(expectation.met(&desktop_with(vec![window("DP-1:2", true, 800)], vec![])));
         assert_eq!(
-            expectation.success(&seen(vec![window("DP-1:2", true, 800)], vec![])),
+            expectation.success(&desktop_with(vec![window("DP-1:2", true, 800)], vec![])),
             "toggled: window a (kitty, \"shell\") is now floating"
         );
         assert_eq!(
-            expectation.no_effect(&seen(vec![window("DP-1:2", false, 800)], vec![])),
+            expectation.no_effect(&desktop_with(vec![window("DP-1:2", false, 800)], vec![])),
             "unchanged: window a (kitty, \"shell\") is still not floating after 1 s"
         );
     }
@@ -455,21 +449,22 @@ mod tests {
             was: (800, 600),
         };
 
-        assert!(!expectation.met(&seen(vec![window("DP-1:2", false, 800)], vec![])));
+        assert!(!expectation.met(&desktop_with(vec![window("DP-1:2", false, 800)], vec![])));
         assert_eq!(
-            expectation.success(&seen(vec![window("DP-1:2", false, 900)], vec![])),
+            expectation.success(&desktop_with(vec![window("DP-1:2", false, 900)], vec![])),
             "resized: window a (kitty, \"shell\") is now 900x600 (was 800x600)"
         );
         assert!(
             expectation
-                .no_effect(&seen(vec![window("DP-1:2", false, 800)], vec![]))
+                .no_effect(&desktop_with(vec![window("DP-1:2", false, 800)], vec![]))
                 .starts_with("unchanged: window a (kitty, \"shell\") is still 800x600 after 1 s")
         );
     }
 
     #[test]
     fn a_layout_is_set_when_the_workspace_reports_it_and_floating_means_stacking() {
-        let with_layout = |layout: &str| seen(vec![], vec![workspace("DP-1:2", 1, true, layout).0]);
+        let with_layout =
+            |layout: &str| desktop_with(vec![], vec![workspace("DP-1:2", 1, true, layout).0]);
         let expectation = Expectation::LayoutIs {
             workspace: workspace("DP-1:2", 1, true, "dwindle").0,
             layout: "floating".to_owned(),
@@ -495,7 +490,7 @@ mod tests {
             workspace: shown.clone(),
         };
         let toggle = Expectation::OverviewOpen(false);
-        let now = seen(vec![], vec![shown]);
+        let now = desktop_with(vec![], vec![shown]);
 
         assert_eq!(
             switch.already(&now).as_deref(),
@@ -512,21 +507,20 @@ mod tests {
         };
 
         assert_eq!(expectation.wait(), Duration::from_secs(3));
-        assert!(!expectation.met(&seen(vec![window("DP-1:2", false, 800)], vec![])));
-        assert!(expectation.met(&seen(vec![], vec![])));
+        assert!(!expectation.met(&desktop_with(vec![window("DP-1:2", false, 800)], vec![])));
+        assert!(expectation.met(&desktop_with(vec![], vec![])));
     }
 
     #[test]
     fn the_overview_is_toggled_when_it_is_open_or_shut_as_asked() {
         let expectation = Expectation::OverviewOpen(true);
-        let mut open = seen(vec![], vec![]);
-        open.overview_open = Some(true);
+        let open = desktop_with_overview(vec![], vec![], true);
 
-        assert!(!expectation.met(&seen(vec![], vec![])));
+        assert!(!expectation.met(&desktop_with(vec![], vec![])));
         assert!(expectation.met(&open));
         assert_eq!(expectation.success(&open), "the overview is now open");
         assert_eq!(
-            expectation.no_effect(&seen(vec![], vec![])),
+            expectation.no_effect(&desktop_with(vec![], vec![])),
             "unchanged: the overview is still shut after 1 s"
         );
     }
@@ -545,7 +539,7 @@ mod tests {
 
         assert_eq!(
             expectation
-                .answered_instead(&seen(
+                .answered_instead(&desktop_with(
                     vec![editor.clone(), other_kitty.clone(), dialog],
                     vec![]
                 ))
@@ -553,11 +547,14 @@ mod tests {
             Some("still open: kitty is asking \"Close this window?\" (dialog window c)")
         );
         assert_eq!(
-            expectation.answered_instead(&seen(vec![editor.clone(), other_kitty.clone()], vec![])),
+            expectation.answered_instead(&desktop_with(
+                vec![editor.clone(), other_kitty.clone()],
+                vec![]
+            )),
             None
         );
         assert_eq!(
-            expectation.no_effect(&seen(vec![editor, other_kitty], vec![])),
+            expectation.no_effect(&desktop_with(vec![editor, other_kitty], vec![])),
             "unchanged: window a (kitty, \"shell\") is still open after 3 s"
         );
     }

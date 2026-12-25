@@ -1,4 +1,5 @@
-use crate::placement::{Rect, window_by_id};
+use crate::desktop::{Output, Window};
+use crate::placement::Rect;
 use crate::screen::Area;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -6,20 +7,13 @@ use std::collections::VecDeque;
 pub const KEPT_CAPTURES: usize = 20;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct MonitorGeometry {
-    pub name: String,
-    pub area: Rect,
-    pub scale: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub enum Covered {
     Window {
         window_id: String,
         area: Rect,
-        monitor: Option<MonitorGeometry>,
+        output: Option<Output>,
     },
-    Monitors(Vec<MonitorGeometry>),
+    Outputs(Vec<Output>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,23 +29,25 @@ impl CapturedArea {
         area: &Area,
         screen: Rect,
         image: (u32, u32),
-        windows: &[Value],
-        outputs: &[Value],
+        windows: &[Window],
+        outputs: &[Output],
     ) -> CapturedArea {
-        let known = monitors(outputs);
+        let enabled = || outputs.iter().filter(|output| output.enabled);
         let covered = match area {
             Area::Window(window_id) => Covered::Window {
                 window_id: window_id.clone(),
                 area: screen,
-                monitor: window_by_id(windows, window_id)
-                    .and_then(|window| window.get("output")?.as_str())
-                    .and_then(|output| known.iter().find(|monitor| monitor.name == output))
+                output: windows
+                    .iter()
+                    .find(|window| &window.id == window_id)
+                    .and_then(|window| window.output.as_deref())
+                    .and_then(|name| enabled().find(|output| output.name == name))
                     .cloned(),
             },
-            _ => Covered::Monitors(
-                known
-                    .into_iter()
-                    .filter(|monitor| monitor.area.overlap(&screen) > 0)
+            _ => Covered::Outputs(
+                enabled()
+                    .filter(|output| output.area.is_some_and(|area| area.overlap(&screen) > 0))
+                    .cloned()
                     .collect(),
             ),
         };
@@ -81,54 +77,52 @@ impl CapturedArea {
         ))
     }
 
-    pub fn monitors(&self) -> Vec<&MonitorGeometry> {
+    pub fn outputs(&self) -> Vec<&Output> {
         match &self.covered {
-            Covered::Window { monitor, .. } => monitor.iter().collect(),
-            Covered::Monitors(monitors) => monitors.iter().collect(),
+            Covered::Window { output, .. } => output.iter().collect(),
+            Covered::Outputs(outputs) => outputs.iter().collect(),
         }
     }
 
-    pub fn stale_because(&self, windows: &[Value], outputs: &[Value]) -> Option<String> {
-        let now = monitors(outputs);
+    pub fn stale_because(&self, windows: &[Window], outputs: &[Output]) -> Option<String> {
         match &self.covered {
             Covered::Window {
                 window_id,
                 area,
-                monitor,
+                output,
             } => {
-                let Some(window) = window_by_id(windows, window_id) else {
+                let Some(window) = windows.iter().find(|window| &window.id == window_id) else {
                     return Some(format!("window {window_id} has closed"));
                 };
-                let Some(monitor) = monitor else {
+                let Some(output) = output else {
                     return Some(
                         "umbriel-mcp could not read the window's monitor when it was taken"
                             .to_owned(),
                     );
                 };
-                let now_on = window.get("output").and_then(Value::as_str);
-                if now_on != Some(monitor.name.as_str()) {
+                let now_on = window.output.as_deref();
+                if now_on != Some(output.name.as_str()) {
                     return Some(format!(
                         "window {window_id} moved from {} to {}",
-                        monitor.name,
+                        output.name,
                         now_on.unwrap_or("no monitor")
                     ));
                 }
-                let now_at = crate::placement::window_rect(window);
-                if now_at != Some(*area) {
+                if window.area != Some(*area) {
                     return Some(format!(
                         "window {window_id} moved or resized: it was {} when captured and is now {}",
                         geometry(area),
-                        now_at.as_ref().map_or("unknown".to_owned(), geometry)
+                        window.area.as_ref().map_or("unknown".to_owned(), geometry)
                     ));
                 }
-                monitor_change(monitor, &now)
+                output_change(output, outputs)
             }
-            Covered::Monitors(captured) if captured.is_empty() => Some(
+            Covered::Outputs(captured) if captured.is_empty() => Some(
                 "umbriel-mcp could not read the monitors it covers when it was taken".to_owned(),
             ),
-            Covered::Monitors(captured) => captured
+            Covered::Outputs(captured) => captured
                 .iter()
-                .find_map(|monitor| monitor_change(monitor, &now)),
+                .find_map(|output| output_change(output, outputs)),
         }
     }
 }
@@ -139,18 +133,17 @@ pub struct RememberedCapture {
 }
 
 impl RememberedCapture {
-    pub fn monitor_facts(&self) -> Value {
+    pub fn output_facts(&self) -> Value {
         self.captured
-            .monitors()
+            .outputs()
             .iter()
-            .map(|monitor| {
+            .map(|output| {
                 serde_json::json!({
-                    "name": monitor.name,
-                    "scale": monitor.scale,
-                    "logical": {
-                        "x": monitor.area.x, "y": monitor.area.y,
-                        "width": monitor.area.width, "height": monitor.area.height
-                    }
+                    "name": output.name,
+                    "scale": output.scale,
+                    "logical": output.area.map(|area| serde_json::json!({
+                        "x": area.x, "y": area.y, "width": area.width, "height": area.height
+                    }))
                 })
             })
             .collect()
@@ -159,13 +152,13 @@ impl RememberedCapture {
     pub fn description(&self) -> String {
         let scaled: String = self
             .captured
-            .monitors()
+            .outputs()
             .iter()
-            .filter(|monitor| monitor.scale != 1.0)
-            .map(|monitor| {
+            .filter(|output| output.scale != 1.0)
+            .map(|output| {
                 format!(
                     " {} is scaled {}x; every coordinate here is in logical pixels.",
-                    monitor.name, monitor.scale
+                    output.name, output.scale
                 )
             })
             .collect();
@@ -214,16 +207,20 @@ fn geometry(area: &Rect) -> String {
     format!("{},{} {}x{}", area.x, area.y, area.width, area.height)
 }
 
-fn monitor_change(captured: &MonitorGeometry, now: &[MonitorGeometry]) -> Option<String> {
-    let Some(current) = now.iter().find(|monitor| monitor.name == captured.name) else {
+fn output_change(captured: &Output, now: &[Output]) -> Option<String> {
+    let Some(current) = now.iter().find(|output| output.name == captured.name) else {
         return Some(format!("monitor {} is gone", captured.name));
     };
+    if !current.enabled {
+        return Some(format!("monitor {} was disabled", captured.name));
+    }
     if current.area != captured.area {
+        let described = |area: &Option<Rect>| area.as_ref().map_or("unknown".to_owned(), geometry);
         return Some(format!(
             "monitor {} changed from {} to {}",
             captured.name,
-            geometry(&captured.area),
-            geometry(&current.area)
+            described(&captured.area),
+            described(&current.area)
         ));
     }
     (current.scale != captured.scale).then(|| {
@@ -234,25 +231,26 @@ fn monitor_change(captured: &MonitorGeometry, now: &[MonitorGeometry]) -> Option
     })
 }
 
-pub fn monitors(outputs: &[Value]) -> Vec<MonitorGeometry> {
-    outputs
-        .iter()
-        .filter_map(|output| {
-            let name = output.get("name")?.as_str()?;
-            Some(MonitorGeometry {
-                name: name.to_owned(),
-                area: crate::placement::output_rect(outputs, name)?,
-                scale: output.get("scale").and_then(Value::as_f64).unwrap_or(1.0),
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CaptureHandles, CapturedArea, Covered, MonitorGeometry};
+    use super::{CaptureHandles, CapturedArea, Covered};
+    use crate::desktop::{Desktop, Output, Window};
     use crate::placement::Rect;
     use serde_json::{Value, json};
+
+    fn typed_outputs(outputs: &[Value]) -> Vec<Output> {
+        Desktop::from_listings(&[("outputs", json!(outputs))])
+            .outputs()
+            .unwrap()
+            .to_vec()
+    }
+
+    fn typed_windows(windows: &[Value]) -> Vec<Window> {
+        Desktop::from_listings(&[("windows", json!(windows))])
+            .windows()
+            .unwrap()
+            .to_vec()
+    }
 
     fn rect(x: i64, y: i64, width: i64, height: i64) -> Rect {
         Rect {
@@ -263,11 +261,13 @@ mod tests {
         }
     }
 
-    fn monitor(name: &str, area: Rect, scale: f64) -> MonitorGeometry {
-        MonitorGeometry {
+    fn output(name: &str, area: Rect, scale: f64) -> Output {
+        Output {
             name: name.to_owned(),
-            area,
+            area: Some(area),
             scale,
+            enabled: true,
+            focused: false,
         }
     }
 
@@ -276,7 +276,7 @@ mod tests {
             covered: Covered::Window {
                 window_id: "editor".to_owned(),
                 area,
-                monitor: Some(monitor("HDMI-A-1", rect(0, 0, 1920, 1080), 1.0)),
+                output: Some(output("HDMI-A-1", rect(0, 0, 1920, 1080), 1.0)),
             },
             image_width: image.0,
             image_height: image.1,
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn a_region_capture_maps_from_the_region_and_refuses_points_outside_the_image() {
         let capture = CapturedArea {
-            covered: Covered::Monitors(vec![monitor("HDMI-A-1", rect(0, 0, 1920, 1080), 1.0)]),
+            covered: Covered::Outputs(vec![output("HDMI-A-1", rect(0, 0, 1920, 1080), 1.0)]),
             image_width: 300,
             image_height: 150,
             screen: rect(100, 200, 300, 150),
@@ -317,10 +317,10 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_of_a_scaled_monitor_maps_image_pixels_to_logical_screen_pixels() {
+    fn a_capture_of_a_scaled_output_maps_image_pixels_to_logical_screen_pixels() {
         let dp1 = rect(1920, 0, 1920, 1080);
         let capture = CapturedArea {
-            covered: Covered::Monitors(vec![monitor("DP-1", dp1, 2.0)]),
+            covered: Covered::Outputs(vec![output("DP-1", dp1, 2.0)]),
             image_width: 1024,
             image_height: 576,
             screen: dp1,
@@ -343,50 +343,64 @@ mod tests {
     }
 
     #[test]
-    fn a_window_capture_is_fresh_until_the_window_moves_resizes_closes_or_changes_monitor() {
+    fn a_window_capture_is_fresh_until_the_window_moves_resizes_closes_or_changes_output() {
         let capture = window_capture(rect(7, 35, 1906, 1038), (1024, 558));
         let unscaled = outputs(1.0);
 
         assert_eq!(
-            capture.stale_because(&[editor("HDMI-A-1", 7, 1906)], &unscaled),
+            capture.stale_because(
+                &typed_windows(&[editor("HDMI-A-1", 7, 1906)]),
+                &typed_outputs(&unscaled)
+            ),
             None
         );
         assert_eq!(
             capture
-                .stale_because(&[editor("HDMI-A-1", 7, 950)], &unscaled)
+                .stale_because(
+                    &typed_windows(&[editor("HDMI-A-1", 7, 950)]),
+                    &typed_outputs(&unscaled)
+                )
                 .as_deref(),
             Some(
                 "window editor moved or resized: it was 7,35 1906x1038 when captured and is now 7,35 950x1038"
             )
         );
         assert_eq!(
-            capture.stale_because(&[], &unscaled).as_deref(),
+            capture
+                .stale_because(&[], &typed_outputs(&unscaled))
+                .as_deref(),
             Some("window editor has closed")
         );
         assert_eq!(
             capture
-                .stale_because(&[editor("DP-1", 7, 1906)], &unscaled)
+                .stale_because(
+                    &typed_windows(&[editor("DP-1", 7, 1906)]),
+                    &typed_outputs(&unscaled)
+                )
                 .as_deref(),
             Some("window editor moved from HDMI-A-1 to DP-1")
         );
     }
 
     #[test]
-    fn a_window_capture_is_stale_when_its_monitors_scale_changes() {
+    fn a_window_capture_is_stale_when_its_outputs_scale_changes() {
         let capture = window_capture(rect(7, 35, 1906, 1038), (1024, 558));
 
         assert_eq!(
             capture
-                .stale_because(&[editor("HDMI-A-1", 7, 1906)], &outputs(2.0))
+                .stale_because(
+                    &typed_windows(&[editor("HDMI-A-1", 7, 1906)]),
+                    &typed_outputs(&outputs(2.0))
+                )
                 .as_deref(),
             Some("monitor HDMI-A-1's scale changed from 1 to 2")
         );
     }
 
     #[test]
-    fn a_monitor_or_region_capture_is_stale_when_its_monitor_changes_geometry_or_scale_or_goes() {
+    fn an_output_or_region_capture_is_stale_when_its_output_changes_geometry_or_scale_or_goes() {
         let capture = CapturedArea {
-            covered: Covered::Monitors(super::monitors(&outputs(1.0))[..1].to_vec()),
+            covered: Covered::Outputs(typed_outputs(&outputs(1.0))[..1].to_vec()),
             image_width: 300,
             image_height: 150,
             screen: rect(100, 200, 300, 150),
@@ -394,17 +408,26 @@ mod tests {
         let mut moved = outputs(1.0);
         moved[0]["position"]["x"] = json!(1920);
 
-        assert_eq!(capture.stale_because(&[], &outputs(1.0)), None);
         assert_eq!(
-            capture.stale_because(&[], &outputs(1.0)[1..]).as_deref(),
+            capture.stale_because(&[], &typed_outputs(&outputs(1.0))),
+            None
+        );
+        assert_eq!(
+            capture
+                .stale_because(&[], &typed_outputs(&outputs(1.0)[1..]))
+                .as_deref(),
             Some("monitor HDMI-A-1 is gone")
         );
         assert_eq!(
-            capture.stale_because(&[], &moved).as_deref(),
+            capture
+                .stale_because(&[], &typed_outputs(&moved))
+                .as_deref(),
             Some("monitor HDMI-A-1 changed from 0,0 1920x1080 to 1920,0 1920x1080")
         );
         assert_eq!(
-            capture.stale_because(&[], &outputs(1.5)).as_deref(),
+            capture
+                .stale_because(&[], &typed_outputs(&outputs(1.5)))
+                .as_deref(),
             Some("monitor HDMI-A-1's scale changed from 1 to 1.5")
         );
     }
@@ -431,7 +454,7 @@ mod tests {
     #[test]
     fn the_last_pixel_of_a_capture_larger_than_its_area_stays_inside_it() {
         let capture = CapturedArea {
-            covered: Covered::Monitors(vec![monitor("DP-1", rect(1920, 0, 1920, 1080), 2.0)]),
+            covered: Covered::Outputs(vec![output("DP-1", rect(1920, 0, 1920, 1080), 2.0)]),
             image_width: 200,
             image_height: 100,
             screen: rect(2000, 100, 100, 50),
@@ -442,19 +465,19 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_whose_monitors_could_not_be_read_is_never_trusted() {
+    fn a_capture_whose_outputs_could_not_be_read_is_never_trusted() {
         let window = CapturedArea {
             covered: Covered::Window {
                 window_id: "editor".to_owned(),
                 area: rect(7, 35, 1906, 1038),
-                monitor: None,
+                output: None,
             },
             image_width: 1024,
             image_height: 558,
             screen: rect(7, 35, 1906, 1038),
         };
         let region = CapturedArea {
-            covered: Covered::Monitors(vec![]),
+            covered: Covered::Outputs(vec![]),
             image_width: 10,
             image_height: 10,
             screen: rect(0, 0, 10, 10),
@@ -462,32 +485,37 @@ mod tests {
 
         assert_eq!(
             window
-                .stale_because(&[editor("HDMI-A-1", 7, 1906)], &outputs(1.0))
+                .stale_because(
+                    &typed_windows(&[editor("HDMI-A-1", 7, 1906)]),
+                    &typed_outputs(&outputs(1.0))
+                )
                 .as_deref(),
             Some("umbriel-mcp could not read the window's monitor when it was taken")
         );
         assert_eq!(
-            region.stale_because(&[], &outputs(1.0)).as_deref(),
+            region
+                .stale_because(&[], &typed_outputs(&outputs(1.0)))
+                .as_deref(),
             Some("umbriel-mcp could not read the monitors it covers when it was taken")
         );
     }
 
     #[test]
-    fn a_taken_capture_records_the_window_with_its_monitor_or_the_monitors_a_region_overlaps() {
+    fn a_taken_capture_records_the_window_with_its_output_or_the_outputs_a_region_overlaps() {
         let windows = [editor("HDMI-A-1", 7, 1906)];
         let window = CapturedArea::taken(
             &crate::screen::Area::Window("editor".to_owned()),
             rect(7, 35, 1906, 1038),
             (1024, 558),
-            &windows,
-            &outputs(1.0),
+            &typed_windows(&windows),
+            &typed_outputs(&outputs(1.0)),
         );
         let across_both = CapturedArea::taken(
             &crate::screen::Area::WholeScreen,
             rect(1800, 0, 300, 100),
             (300, 100),
-            &windows,
-            &outputs(1.0),
+            &typed_windows(&windows),
+            &typed_outputs(&outputs(1.0)),
         );
 
         assert_eq!(
@@ -495,16 +523,51 @@ mod tests {
             Covered::Window {
                 window_id: "editor".to_owned(),
                 area: rect(7, 35, 1906, 1038),
-                monitor: Some(monitor("HDMI-A-1", rect(0, 0, 1920, 1080), 1.0)),
+                output: Some(output("HDMI-A-1", rect(0, 0, 1920, 1080), 1.0)),
             }
         );
         assert_eq!(
             across_both
-                .monitors()
+                .outputs()
                 .iter()
-                .map(|monitor| monitor.name.as_str())
+                .map(|output| output.name.as_str())
                 .collect::<Vec<_>>(),
             ["HDMI-A-1", "DP-1"]
+        );
+    }
+
+    #[test]
+    fn a_disabled_output_is_never_recorded_and_disabling_one_makes_its_captures_stale() {
+        let mut with_dp1_disabled = outputs(1.0);
+        with_dp1_disabled[1]["enabled"] = json!(false);
+        let across_both = CapturedArea::taken(
+            &crate::screen::Area::WholeScreen,
+            rect(1800, 0, 300, 100),
+            (300, 100),
+            &[],
+            &typed_outputs(&with_dp1_disabled),
+        );
+        let of_dp1 = CapturedArea::taken(
+            &crate::screen::Area::Output("DP-1".to_owned()),
+            rect(1920, 0, 1920, 1080),
+            (1024, 576),
+            &[],
+            &typed_outputs(&outputs(1.0)),
+        );
+
+        assert_eq!(
+            across_both
+                .outputs()
+                .iter()
+                .map(|output| output.name.as_str())
+                .collect::<Vec<_>>(),
+            ["HDMI-A-1"]
+        );
+        assert_eq!(
+            of_dp1
+                .stale_because(&[], &typed_outputs(&with_dp1_disabled))
+                .as_deref(),
+            Some("monitor DP-1 was disabled")
         );
     }
 }

@@ -267,24 +267,15 @@ fn grim(extra_args: &[String]) -> Result<Vec<u8>> {
 }
 
 fn whole_screen_area() -> Option<crate::placement::Rect> {
-    let areas: Vec<_> = crate::handles::monitors(&crate::ipc::listed("outputs"))
-        .into_iter()
-        .map(|monitor| monitor.area)
-        .collect();
-    let left = areas.iter().map(|area| area.x).min()?;
-    let top = areas.iter().map(|area| area.y).min()?;
-    let right = areas.iter().map(|area| area.x + area.width).max()?;
-    let bottom = areas.iter().map(|area| area.y + area.height).max()?;
-    Some(crate::placement::Rect {
-        x: left,
-        y: top,
-        width: right - left,
-        height: bottom - top,
-    })
+    crate::desktop::Desktop::fresh().extent().ok()
 }
 
 fn output_area(output_name: &str) -> Option<crate::placement::Rect> {
-    crate::placement::output_rect(&crate::ipc::listed("outputs"), output_name)
+    crate::desktop::Desktop::fresh()
+        .output(output_name)
+        .ok()
+        .flatten()
+        .and_then(|output| output.area)
 }
 
 pub fn grim_supports_toplevel_capture() -> bool {
@@ -322,7 +313,7 @@ const OLDER_GRIM: &str = "capturing a window by itself needs grim 1.5 or newer (
 
 fn capture_from_screen(
     window_id: &str,
-    placement: &crate::ipc::WindowPlacement,
+    placement: &crate::placement::WindowPlacement,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     match placement.on_screen {
         OnScreen::Hidden => {
@@ -363,18 +354,19 @@ fn capture_from_screen(
             .collect();
         notes.push(format!("Partly covered by {}.", overlapping.join(", ")));
     }
-    Ok((grim(&["-g".into(), placement.geometry.clone()])?, notes))
+    Ok((grim(&["-g".into(), placement.geometry()])?, notes))
 }
 
 struct WindowPicture {
     png: Vec<u8>,
-    placement: crate::ipc::WindowPlacement,
+    placement: crate::placement::WindowPlacement,
     notes: Vec<String>,
     captured_by: &'static str,
 }
 
 fn capture_window(window_id: &str) -> Result<WindowPicture> {
-    let placement = crate::ipc::window_placement(window_id)?;
+    let placement =
+        crate::placement::window_placement(&crate::desktop::Desktop::fresh(), window_id)?;
     let visibility = || {
         visibility_note(window_id, placement.on_screen)
             .into_iter()
@@ -430,8 +422,9 @@ pub fn capture(area: &Area, max_width: u32) -> Result<Capture> {
     match area {
         Area::Window(id) => {
             let picture = capture_window(id)?;
-            let (width, height) = picture.placement.size;
-            let mut capture = Capture::from_png(&picture.png, picture.placement.origin, max_width)?
+            let area = picture.placement.area;
+            let (width, height) = (area.width, area.height);
+            let mut capture = Capture::from_png(&picture.png, (area.x, area.y), max_width)?
                 .covering_screen_area(width, height);
             capture.shown_on_screen = picture.placement.shown_on_screen;
             capture.window_title = picture.placement.title;

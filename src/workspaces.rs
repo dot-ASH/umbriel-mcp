@@ -1,5 +1,3 @@
-use serde_json::Value;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workspace {
     pub id: String,
@@ -25,25 +23,6 @@ impl Workspace {
         };
         format!("{}{name} (id {})", self.position(), self.id)
     }
-}
-
-pub fn from_listing(listing: &[Value]) -> Vec<Workspace> {
-    listing
-        .iter()
-        .filter_map(|entry| {
-            let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
-            let flag = |key: &str| entry.get(key).and_then(Value::as_bool).unwrap_or(false);
-            Some(Workspace {
-                id: text("id")?,
-                name: text("name").unwrap_or_default(),
-                index: entry.get("index")?.as_u64()?,
-                output: text("output").unwrap_or_default(),
-                layout: text("layout").unwrap_or_default(),
-                active: flag("active"),
-                focused: flag("focused"),
-            })
-        })
-        .collect()
 }
 
 fn known_workspaces(all: &[Workspace]) -> String {
@@ -188,8 +167,7 @@ pub fn the_one<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Workspace, from_listing, matching, the_one};
-    use serde_json::json;
+    use super::{Workspace, matching, the_one};
 
     fn workspace(id: &str, name: &str, index: u64, output: &str, focused: bool) -> Workspace {
         Workspace {
@@ -219,25 +197,6 @@ mod tests {
             .into_iter()
             .map(|workspace| workspace.id.as_str())
             .collect()
-    }
-
-    #[test]
-    fn workspaces_are_read_from_umbriels_listing() {
-        let listing = json!([{"id": "DP-1:9", "name": "4", "index": 4, "output": "DP-1",
-                              "layout": "scrolling", "active": true, "focused": false}]);
-
-        assert_eq!(
-            from_listing(listing.as_array().unwrap()),
-            vec![Workspace {
-                id: "DP-1:9".to_owned(),
-                name: "4".to_owned(),
-                index: 4,
-                output: "DP-1".to_owned(),
-                layout: "scrolling".to_owned(),
-                active: true,
-                focused: false,
-            }]
-        );
     }
 
     #[test]

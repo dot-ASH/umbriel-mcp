@@ -364,15 +364,16 @@ pub fn would_disable_every_output(enabled_outputs: &[String], key: &str, value: 
         && enabled_outputs.iter().all(|name| name == output)
 }
 
-fn live_enabled_outputs() -> Result<Vec<String>> {
-    let outputs = crate::ipc::query("outputs")?;
-    Ok(outputs
-        .as_array()
+fn enabled_output_names(desktop: &crate::desktop::Desktop) -> Result<Vec<String>> {
+    Ok(desktop
+        .enabled_outputs()?
         .into_iter()
-        .flatten()
-        .filter(|output| output.get("enabled").and_then(Json::as_bool) == Some(true))
-        .filter_map(|output| output.get("name").and_then(Json::as_str).map(str::to_owned))
+        .map(|output| output.name.clone())
         .collect())
+}
+
+fn live_enabled_outputs() -> Result<Vec<String>> {
+    enabled_output_names(&crate::desktop::Desktop::fresh())
 }
 
 fn refuse_disabling_every_output(key: &str, value: &Value) -> Result<()> {
@@ -672,5 +673,25 @@ mod tests {
             &off
         ));
         assert!(!would_disable_every_output(&one, "layout.gap", &off));
+    }
+
+    #[test]
+    fn the_outputs_that_count_as_enabled_include_ones_an_older_umbriel_does_not_mark() {
+        let desktop = crate::desktop::Desktop::from_listings(&[(
+            "outputs",
+            serde_json::json!([
+                {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+                 "logical_size": {"width": 1920, "height": 1080}},
+                {"name": "DP-1", "position": {"x": 1920, "y": 0},
+                 "logical_size": {"width": 1920, "height": 1080}},
+                {"name": "eDP-1", "enabled": false, "position": {"x": 3840, "y": 0},
+                 "logical_size": {"width": 1280, "height": 800}}
+            ]),
+        )]);
+
+        assert_eq!(
+            super::enabled_output_names(&desktop).unwrap(),
+            ["HDMI-A-1", "DP-1"]
+        );
     }
 }

@@ -1,5 +1,5 @@
+use crate::desktop::Desktop;
 use anyhow::{Context, Result, anyhow};
-use serde_json::Value;
 use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -12,83 +12,40 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use wl_clipboard_rs::copy;
 use wl_clipboard_rs::paste::{self, ClipboardType, MimeType as PasteMimeType, Seat};
 
-#[derive(Clone, Copy)]
-struct DesktopLayout {
-    origin_x: i64,
-    origin_y: i64,
-    width: u32,
-    height: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerMotion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
-impl DesktopLayout {
-    fn from_outputs(outputs: &[Value]) -> Result<Self> {
-        let mut enabled_outputs = outputs.iter().filter(|output| {
-            output
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
-        let first = enabled_outputs
-            .next()
-            .ok_or_else(|| anyhow!("Umbriel reports no enabled outputs"))?;
-        let mut min_x = output_position(first, "x")?;
-        let mut min_y = output_position(first, "y")?;
-        let mut max_x = min_x + output_dimension(first, "width")?;
-        let mut max_y = min_y + output_dimension(first, "height")?;
-        for output in enabled_outputs {
-            let x = output_position(output, "x")?;
-            let y = output_position(output, "y")?;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x + output_dimension(output, "width")?);
-            max_y = max_y.max(y + output_dimension(output, "height")?);
-        }
-        let width = u32::try_from(max_x - min_x)
-            .context("Umbriel desktop layout width is outside the supported range")?;
-        let height = u32::try_from(max_y - min_y)
-            .context("Umbriel desktop layout height is outside the supported range")?;
-        if width == 0 || height == 0 {
-            return Err(anyhow!("Umbriel reports an empty desktop layout"));
-        }
-        Ok(Self {
-            origin_x: min_x,
-            origin_y: min_y,
-            width,
-            height,
-        })
+pub fn absolute_motion(desktop: &Desktop, x: i32, y: i32) -> Result<PointerMotion> {
+    let extent = desktop.extent()?;
+    let width = u32::try_from(extent.width)
+        .context("Umbriel desktop layout width is outside the supported range")?;
+    let height = u32::try_from(extent.height)
+        .context("Umbriel desktop layout height is outside the supported range")?;
+    if width == 0 || height == 0 {
+        return Err(anyhow!("Umbriel reports an empty desktop layout"));
     }
-
-    fn absolute_position(self, x: i32, y: i32) -> Result<(u32, u32)> {
-        let relative_x = i64::from(x) - self.origin_x;
-        let relative_y = i64::from(y) - self.origin_y;
-        if relative_x < 0
-            || relative_y < 0
-            || relative_x >= i64::from(self.width)
-            || relative_y >= i64::from(self.height)
-        {
-            return Err(anyhow!(
-                "pointer position ({x},{y}) is outside Umbriel's desktop layout"
-            ));
-        }
-        Ok((relative_x as u32, relative_y as u32))
+    let relative_x = i64::from(x) - extent.x;
+    let relative_y = i64::from(y) - extent.y;
+    if relative_x < 0
+        || relative_y < 0
+        || relative_x >= i64::from(width)
+        || relative_y >= i64::from(height)
+    {
+        return Err(anyhow!(
+            "pointer position ({x},{y}) is outside Umbriel's desktop layout"
+        ));
     }
-}
-
-fn output_position(output: &Value, axis: &str) -> Result<i64> {
-    output
-        .get("position")
-        .and_then(|position| position.get(axis))
-        .and_then(Value::as_i64)
-        .ok_or_else(|| anyhow!("Umbriel output is missing position.{axis}"))
-}
-
-fn output_dimension(output: &Value, dimension: &str) -> Result<i64> {
-    output
-        .get("logical_size")
-        .and_then(|size| size.get(dimension))
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| anyhow!("Umbriel output is missing a valid logical_size.{dimension}"))
+    Ok(PointerMotion {
+        x: relative_x as u32,
+        y: relative_y as u32,
+        width,
+        height,
+    })
 }
 
 #[derive(Default)]
@@ -205,7 +162,6 @@ struct WaylandPointer {
     _queue: EventQueue<InputGlobals>,
     _globals: InputGlobals,
     pointer: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
-    layout: DesktopLayout,
     started_at: Instant,
 }
 
@@ -222,11 +178,6 @@ impl WaylandPointer {
                 "Umbriel does not expose zwlr_virtual_pointer_manager_v1; check for a restricted Wayland session"
             )
         })?;
-        let output_response = crate::ipc::query("outputs")?;
-        let outputs = output_response
-            .as_array()
-            .ok_or_else(|| anyhow!("Umbriel returned an invalid output list"))?;
-        let layout = DesktopLayout::from_outputs(outputs)?;
         let pointer = manager.create_virtual_pointer(Some(seat), &queue_handle, ());
         queue
             .roundtrip(&mut globals)
@@ -236,7 +187,6 @@ impl WaylandPointer {
             _queue: queue,
             _globals: globals,
             pointer,
-            layout,
             started_at: Instant::now(),
         })
     }
@@ -251,10 +201,9 @@ impl WaylandPointer {
             .with_context(|| format!("could not send virtual pointer {action} to Wayland"))
     }
 
-    fn move_to(&self, x: i32, y: i32) -> Result<()> {
-        let (x, y) = self.layout.absolute_position(x, y)?;
+    fn move_to(&self, motion: PointerMotion) -> Result<()> {
         self.pointer
-            .motion_absolute(self.time(), x, y, self.layout.width, self.layout.height);
+            .motion_absolute(self.time(), motion.x, motion.y, motion.width, motion.height);
         self.pointer.frame();
         self.flush("movement")
     }
@@ -319,7 +268,8 @@ fn locked_pointer() -> Result<std::sync::MutexGuard<'static, WaylandPointer>> {
 }
 
 pub fn move_pointer(x: i32, y: i32) -> Result<()> {
-    locked_pointer()?.move_to(x, y)
+    let motion = absolute_motion(&Desktop::fresh(), x, y)?;
+    locked_pointer()?.move_to(motion)
 }
 
 pub fn click(button: &str, double: bool) -> Result<()> {
@@ -342,12 +292,13 @@ pub fn scroll(turn: WheelTurn) -> Result<()> {
 
 pub fn drag(from: (i32, i32), to: (i32, i32), button: &str) -> Result<()> {
     pointer_button_code(button)?;
+    let desktop = Desktop::fresh();
+    let start = absolute_motion(&desktop, from.0, from.1)?;
+    let end = absolute_motion(&desktop, to.0, to.1)?;
     let pointer = locked_pointer()?;
-    pointer.layout.absolute_position(from.0, from.1)?;
-    pointer.layout.absolute_position(to.0, to.1)?;
-    pointer.move_to(from.0, from.1)?;
+    pointer.move_to(start)?;
     pointer.button(button, wl_pointer::ButtonState::Pressed)?;
-    let moved = pointer.move_to(to.0, to.1);
+    let moved = pointer.move_to(end);
     let released = pointer.button(button, wl_pointer::ButtonState::Released);
     moved?;
     released
@@ -476,7 +427,7 @@ fn wheel_requests(direction: ScrollDirection, notches: i32) -> Vec<WheelRequest>
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopLayout, ScrollDirection, WheelRequest, WheelTurn};
+    use super::{ScrollDirection, WheelRequest, WheelTurn};
     use serde_json::json;
     use wayland_client::protocol::wl_pointer::Axis;
 
@@ -542,41 +493,83 @@ mod tests {
         assert!(message.contains("up, down, left or right"), "{message}");
     }
 
-    #[test]
-    fn absolute_pointer_extent_spans_all_enabled_outputs() {
-        let outputs = json!([
-            {"enabled":true,"position":{"x":0,"y":0},"logical_size":{"width":1920,"height":1080}},
-            {"enabled":true,"position":{"x":1920,"y":0},"logical_size":{"width":1920,"height":1080}},
-            {"enabled":false,"position":{"x":3840,"y":0},"logical_size":{"width":1920,"height":1080}}
-        ]);
-        let layout = DesktopLayout::from_outputs(outputs.as_array().unwrap()).unwrap();
-        assert_eq!((layout.width, layout.height), (3840, 1080));
-        assert_eq!(layout.absolute_position(2000, 100).unwrap(), (2000, 100));
+    fn desktop_of(outputs: serde_json::Value) -> crate::desktop::Desktop {
+        crate::desktop::Desktop::from_listings(&[("outputs", outputs)])
     }
 
     #[test]
-    fn absolute_pointer_coordinates_account_for_negative_output_origins() {
-        let outputs = json!([
-            {"enabled":true,"position":{"x":-1280,"y":-200},"logical_size":{"width":1280,"height":1024}},
-            {"enabled":true,"position":{"x":0,"y":0},"logical_size":{"width":1920,"height":1080}}
-        ]);
-        let layout = DesktopLayout::from_outputs(outputs.as_array().unwrap()).unwrap();
-        assert_eq!((layout.origin_x, layout.origin_y), (-1280, -200));
-        assert_eq!((layout.width, layout.height), (3200, 1280));
-        assert_eq!(layout.absolute_position(-1280, -200).unwrap(), (0, 0));
-        assert_eq!(layout.absolute_position(0, 0).unwrap(), (1280, 200));
+    fn the_pointer_follows_outputs_added_or_rescaled_after_it_connected() {
+        let one_output = desktop_of(json!([
+            {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}}
+        ]));
+        let two_outputs = desktop_of(json!([
+            {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}},
+            {"name": "DP-1", "position": {"x": 1920, "y": 0},
+             "logical_size": {"width": 1280, "height": 720}}
+        ]));
+
+        let rescaled_to_two = desktop_of(json!([
+            {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 960, "height": 540}, "scale": 2.0}
+        ]));
+
+        assert_eq!(
+            super::absolute_motion(&one_output, 1500, 100)
+                .unwrap()
+                .width,
+            1920
+        );
+        assert!(super::absolute_motion(&rescaled_to_two, 1500, 100).is_err());
+        assert_eq!(
+            super::absolute_motion(&rescaled_to_two, 900, 100)
+                .unwrap()
+                .width,
+            960
+        );
+        assert!(super::absolute_motion(&one_output, 2500, 100).is_err());
+        assert_eq!(
+            super::absolute_motion(&two_outputs, 2500, 100).unwrap(),
+            super::PointerMotion {
+                x: 2500,
+                y: 100,
+                width: 3200,
+                height: 1080
+            }
+        );
     }
 
     #[test]
-    fn absolute_pointer_rejects_positions_outside_desktop_layout() {
-        let layout = DesktopLayout {
-            origin_x: 0,
-            origin_y: 0,
-            width: 3840,
-            height: 1080,
-        };
-        assert!(layout.absolute_position(-1, 0).is_err());
-        assert!(layout.absolute_position(3840, 0).is_err());
-        assert!(layout.absolute_position(0, 1080).is_err());
+    fn the_pointer_extent_spans_enabled_outputs_and_accounts_for_negative_origins() {
+        let desktop = desktop_of(json!([
+            {"name": "left", "enabled": true, "position": {"x": -1280, "y": -200},
+             "logical_size": {"width": 1280, "height": 1024}},
+            {"name": "main", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}},
+            {"name": "off", "enabled": false, "position": {"x": 1920, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}}
+        ]));
+
+        let corner = super::absolute_motion(&desktop, -1280, -200).unwrap();
+        assert_eq!(
+            (corner.x, corner.y, corner.width, corner.height),
+            (0, 0, 3200, 1280)
+        );
+        assert_eq!(
+            super::absolute_motion(&desktop, 0, 0).unwrap(),
+            super::PointerMotion {
+                x: 1280,
+                y: 200,
+                width: 3200,
+                height: 1280
+            }
+        );
+        for (x, y) in [(-1281, 0), (1920, 0), (0, 1080)] {
+            assert!(
+                super::absolute_motion(&desktop, x, y).is_err(),
+                "({x}, {y})"
+            );
+        }
     }
 }

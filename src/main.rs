@@ -4,6 +4,7 @@ mod capture_target;
 mod checks;
 mod compositor;
 mod config_edit;
+mod desktop;
 mod doctor;
 mod handles;
 mod input;
@@ -31,6 +32,7 @@ mod workspaces;
 use base64::prelude::{BASE64_STANDARD, Engine};
 use capture_target::{CaptureTarget, Purpose};
 use clap::Parser;
+use desktop::Desktop;
 use profile::Profile;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
@@ -135,7 +137,7 @@ fn require_keyboard_focus(window_id: &str, nothing_done: &str) -> Result<(), Err
 
 fn point_past_the_output_edge(
     window_id: &str,
-    placement: &ipc::WindowPlacement,
+    placement: &placement::WindowPlacement,
     output_area: placement::Rect,
     (x, y): (i64, i64),
 ) -> String {
@@ -149,12 +151,7 @@ fn point_past_the_output_edge(
             let layout = layout
                 .map(|name| format!("this {name} layout"))
                 .unwrap_or_else(|| "this layout".to_owned());
-            let window_area = placement::Rect {
-                x: placement.origin.0,
-                y: placement.origin.1,
-                width: placement.size.0,
-                height: placement.size.1,
-            };
+            let window_area = placement.area;
             let visible_part = match window_area.intersection(&output_area) {
                 Some(shown) => format!(
                     "Its visible part is x {} to {}, y {} to {} in window coordinates; pick a \
@@ -176,13 +173,14 @@ fn point_past_the_output_edge(
 }
 
 fn refuse_unreachable_point(
+    desktop: &Desktop,
     window_id: &str,
-    placement: &ipc::WindowPlacement,
+    placement: &placement::WindowPlacement,
     x: i64,
     y: i64,
 ) -> Result<(), ErrorData> {
     let refusal = |reason: String| Err(ErrorData::invalid_params(reason, None));
-    if seat::overview_is_open() {
+    if desktop.overview_open() == Some(true) {
         return refusal(format!(
             "the workspace overview is open and is drawn over every window, so a pointer action \
              meant for window {window_id} would land on the overview; close it with \
@@ -220,8 +218,9 @@ fn refuse_unreachable_point(
 }
 
 fn point_in_window(window_id: &str, x: i32, y: i32) -> Result<(i32, i32), ErrorData> {
-    let placement = ipc::window_placement(window_id).map_err(failed)?;
-    let (width, height) = placement.size;
+    let desktop = Desktop::fresh();
+    let placement = placement::window_placement(&desktop, window_id).map_err(failed)?;
+    let (width, height) = (placement.area.width, placement.area.height);
     if x < 0 || y < 0 || i64::from(x) >= width || i64::from(y) >= height {
         return Err(ErrorData::invalid_params(
             format!(
@@ -231,9 +230,9 @@ fn point_in_window(window_id: &str, x: i32, y: i32) -> Result<(i32, i32), ErrorD
             None,
         ));
     }
-    let screen_x = placement.origin.0 + i64::from(x);
-    let screen_y = placement.origin.1 + i64::from(y);
-    refuse_unreachable_point(window_id, &placement, screen_x, screen_y)?;
+    let screen_x = placement.area.x + i64::from(x);
+    let screen_y = placement.area.y + i64::from(y);
+    refuse_unreachable_point(&desktop, window_id, &placement, screen_x, screen_y)?;
     Ok((screen_x as i32, screen_y as i32))
 }
 
@@ -296,14 +295,15 @@ fn describe_drag(button: &str, from: PointedAt, to: PointedAt) -> String {
 }
 
 fn surface_at(x: i32, y: i32) -> Result<placement::Under, String> {
-    let windows = ipc::windows().map_err(|error| format!("{error:#}"))?;
+    let desktop = Desktop::fresh();
+    let unreadable = |error: anyhow::Error| format!("{error:#}");
     Ok(placement::surface_under(
         i64::from(x),
         i64::from(y),
-        &windows,
-        &ipc::listed("outputs"),
-        &ipc::listed("layers"),
-        seat::overview_is_open(),
+        desktop.windows().map_err(unreadable)?,
+        desktop.outputs().map_err(unreadable)?,
+        desktop.layers().map_err(unreadable)?,
+        desktop.overview_open() == Some(true),
     ))
 }
 
@@ -357,7 +357,7 @@ fn acted_and_checked(
     action: actions::CompositorAction,
     expectation: checks::Expectation,
 ) -> Result<String, ErrorData> {
-    if let Some(nothing_to_do) = expectation.already(&checks::Seen::asked()) {
+    if let Some(nothing_to_do) = expectation.already(&Desktop::fresh()) {
         return Ok(nothing_to_do);
     }
     sent_and_checked(expectation, || ipc::perform(&action).map_err(failed))
@@ -368,16 +368,16 @@ fn sent_and_checked(
     send: impl FnOnce() -> Result<(), ErrorData>,
 ) -> Result<String, ErrorData> {
     send()?;
-    let (_, seen) = checks::wait_until(expectation.wait(), |seen| {
-        expectation.met(seen) || expectation.answered_instead(seen).is_some()
+    let (_, desktop) = checks::wait_until(expectation.wait(), |desktop| {
+        expectation.met(desktop) || expectation.answered_instead(desktop).is_some()
     });
-    if expectation.met(&seen) {
-        Ok(expectation.success(&seen))
-    } else if let Some(answer) = expectation.answered_instead(&seen) {
+    if expectation.met(&desktop) {
+        Ok(expectation.success(&desktop))
+    } else if let Some(answer) = expectation.answered_instead(&desktop) {
         Ok(answer)
     } else {
         Err(ErrorData::internal_error(
-            expectation.no_effect(&seen),
+            expectation.no_effect(&desktop),
             None,
         ))
     }
@@ -388,27 +388,50 @@ fn closed_and_checked(
     window_id: Option<&str>,
     nothing_done: &str,
 ) -> Result<String, ErrorData> {
+    let desktop = Desktop::fresh();
     acted_and_checked(
         actions::CompositorAction::on_window(action_name, window_id),
         checks::Expectation::WindowGone {
-            window_id: chosen_or_focused_window(window_id, nothing_done)?,
-            windows_before: checks::Seen::asked().window_ids(),
+            window_id: chosen_or_focused_window(&desktop, window_id, nothing_done)?,
+            windows_before: checks::window_ids(&desktop),
+        },
+    )
+}
+
+fn checked_toggle(
+    window_id: Option<&str>,
+    action: actions::CompositorAction,
+    flag: checks::WindowFlag,
+) -> Result<String, ErrorData> {
+    let desktop = Desktop::fresh();
+    let window_id = chosen_or_focused_window(&desktop, window_id, "nothing was toggled")?;
+    let was = desktop
+        .window(&window_id)
+        .ok()
+        .flatten()
+        .is_some_and(|window| flag.of(window));
+    acted_and_checked(
+        action,
+        checks::Expectation::WindowFlagFlipped {
+            window_id,
+            flag,
+            was,
         },
     )
 }
 
 fn chosen_or_focused_window(
+    desktop: &Desktop,
     window_id: Option<&str>,
     nothing_done: &str,
 ) -> Result<String, ErrorData> {
     if let Some(id) = window_id {
         return Ok(id.to_owned());
     }
-    let focused = ipc::focused_window().map_err(failed)?;
-    focused
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
+    desktop
+        .focused_window()
+        .map_err(failed)?
+        .map(|window| window.id)
         .ok_or_else(|| {
             ErrorData::invalid_params(format!("no window has focus, so {nothing_done}"), None)
         })
@@ -428,29 +451,35 @@ fn refuse_an_unresolvable_workspace(action: &str) -> Result<(), ErrorData> {
     else {
         return Ok(());
     };
-    let known = workspaces_now(ipc::query)?;
-    workspaces::the_one(selector, words.output.as_deref(), &known)
+    let desktop = Desktop::fresh();
+    workspaces::the_one(selector, words.output.as_deref(), workspaces_of(&desktop)?)
         .map(|_| ())
         .map_err(|reason| ErrorData::invalid_params(format!("{reason}; nothing was sent"), None))
 }
 
 fn raw_expectation(action: &str) -> Option<checks::Expectation> {
     let words = actions::ActionWords::read(&actions::words_for_command_line(action).ok()?)?;
+    let desktop = Desktop::fresh();
     let workspace = || {
-        let known = workspaces_now(ipc::query).ok()?;
-        workspaces::the_one(words.argument.as_deref()?, words.output.as_deref(), &known)
-            .ok()
-            .cloned()
+        workspaces::the_one(
+            words.argument.as_deref()?,
+            words.output.as_deref(),
+            desktop.workspaces().ok()?,
+        )
+        .ok()
+        .cloned()
     };
     let window_id = || {
         let chosen = words.window.as_deref().or(words.argument.as_deref());
-        chosen_or_focused_window(chosen, "nothing was checked").ok()
+        chosen_or_focused_window(&desktop, chosen, "nothing was checked").ok()
     };
-    let flipped = |flag: &'static str| {
+    let flipped = |flag: checks::WindowFlag| {
         let window_id = window_id()?;
-        let was = checks::Seen::asked()
-            .flag(&window_id, flag)
-            .unwrap_or(false);
+        let was = desktop
+            .window(&window_id)
+            .ok()
+            .flatten()
+            .is_some_and(|window| flag.of(window));
         Some(checks::Expectation::WindowFlagFlipped {
             window_id,
             flag,
@@ -463,30 +492,39 @@ fn raw_expectation(action: &str) -> Option<checks::Expectation> {
         }),
         "window-move-to-workspace" => Some(checks::Expectation::WindowOnWorkspace {
             workspace: workspace()?,
-            window_id: chosen_or_focused_window(words.window.as_deref(), "nothing was checked")
-                .ok()?,
+            window_id: chosen_or_focused_window(
+                &desktop,
+                words.window.as_deref(),
+                "nothing was checked",
+            )
+            .ok()?,
         }),
-        "window-toggle-floating" => flipped("floating"),
-        "window-toggle-fullscreen" => flipped("fullscreen"),
+        "window-toggle-floating" => flipped(checks::WindowFlag::Floating),
+        "window-toggle-fullscreen" => flipped(checks::WindowFlag::Fullscreen),
         "workspace-set-layout" => Some(checks::Expectation::LayoutIs {
-            workspace: checks::Seen::asked().focused_workspace()?.clone(),
+            workspace: desktop
+                .workspaces()
+                .ok()?
+                .iter()
+                .find(|workspace| workspace.focused)?
+                .clone(),
             layout: words.argument.as_deref()?.trim().to_lowercase(),
         }),
-        "overview-toggle" => Some(checks::Expectation::OverviewOpen(
-            !checks::Seen::asked().overview_open?,
-        )),
+        "overview-toggle" => Some(checks::Expectation::OverviewOpen(!desktop.overview_open()?)),
         "window-close" | "window-kill" => Some(checks::Expectation::WindowGone {
             window_id: window_id()?,
-            windows_before: checks::Seen::asked().window_ids(),
+            windows_before: checks::window_ids(&desktop),
         }),
         _ => None,
     }
 }
 
-fn what_changed(before: &checks::Seen, after: &checks::Seen) -> Vec<&'static str> {
+fn what_changed(before: &Desktop, after: &Desktop) -> Vec<&'static str> {
     let mut changed = Vec::new();
-    let without_titles = |windows: &[serde_json::Value]| -> Vec<serde_json::Value> {
-        windows
+    let without_titles = |desktop: &Desktop| -> Vec<serde_json::Value> {
+        desktop
+            .window_listing()
+            .unwrap_or_default()
             .iter()
             .cloned()
             .map(|mut window| {
@@ -497,13 +535,13 @@ fn what_changed(before: &checks::Seen, after: &checks::Seen) -> Vec<&'static str
             })
             .collect()
     };
-    if without_titles(&before.windows) != without_titles(&after.windows) {
+    if without_titles(before) != without_titles(after) {
         changed.push("windows");
     }
-    if before.workspaces != after.workspaces {
+    if before.workspaces().unwrap_or_default() != after.workspaces().unwrap_or_default() {
         changed.push("workspaces");
     }
-    if before.overview_open != after.overview_open {
+    if before.overview_open() != after.overview_open() {
         changed.push("the overview");
     }
     changed
@@ -518,14 +556,8 @@ fn acted_unchecked(action: actions::CompositorAction) -> Result<String, ErrorDat
     ))
 }
 
-fn workspaces_now(
-    source: impl Fn(&str) -> anyhow::Result<serde_json::Value>,
-) -> Result<Vec<workspaces::Workspace>, ErrorData> {
-    let listing = source("workspaces").map_err(failed)?;
-    Ok(listing
-        .as_array()
-        .map(|entries| workspaces::from_listing(entries))
-        .unwrap_or_default())
+fn workspaces_of(desktop: &Desktop) -> Result<&[workspaces::Workspace], ErrorData> {
+    desktop.workspaces().map_err(failed)
 }
 
 fn with_positions(
@@ -548,10 +580,14 @@ fn with_positions(
 }
 
 fn resolved_workspace(target: &WorkspaceTarget) -> Result<workspaces::Workspace, ErrorData> {
-    let known = workspaces_now(ipc::query)?;
-    workspaces::the_one(&target.workspace, target.output.as_deref(), &known)
-        .cloned()
-        .map_err(|reason| ErrorData::invalid_params(reason, None))
+    let desktop = Desktop::fresh();
+    workspaces::the_one(
+        &target.workspace,
+        target.output.as_deref(),
+        workspaces_of(&desktop)?,
+    )
+    .cloned()
+    .map_err(|reason| ErrorData::invalid_params(reason, None))
 }
 
 fn on_resolved_workspace(
@@ -816,7 +852,7 @@ fn capture_facts(
         .as_millis() as u64;
     let mut facts = serde_json::json!({
         "capture": remembered.handle,
-        "monitors": remembered.monitor_facts(),
+        "monitors": remembered.output_facts(),
         "area": area_facts(area),
         "image_width": shot.encoded_width,
         "image_height": shot.encoded_height,
@@ -979,16 +1015,15 @@ fn noted_result(block: &seat::InputBlock, mut result: CallToolResult) -> CallToo
 
 fn why_the_wait_was_quiet(area: &screen::Area) -> String {
     let block = seat::input_block_now();
-    let windows = ipc::listed("windows");
-    let outputs = ipc::listed("outputs");
+    let desktop = Desktop::fresh();
     let watched = match area {
         screen::Area::Window(id) => seat::Watched::Window {
             id,
-            entry: placement::window_by_id(&windows, id),
+            entry: desktop.window(id).ok().flatten(),
         },
         _ => seat::Watched::Area,
     };
-    seat::why_nothing_changed(&block, watched, &outputs)
+    seat::why_nothing_changed(&block, watched, desktop.outputs().unwrap_or_default())
 }
 
 fn marked_as_error(error: ErrorData) -> CallToolResponse {
@@ -1240,17 +1275,13 @@ enum Chosen {
 }
 
 fn focused_or_first_output() -> anyhow::Result<String> {
-    let outputs = ipc::listed("outputs");
-    let enabled = || {
-        outputs.iter().filter(|output| {
-            output.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
-        })
-    };
-    enabled()
-        .find(|output| output.get("focused").and_then(serde_json::Value::as_bool) == Some(true))
-        .or_else(|| enabled().next())
-        .and_then(|output| output.get("name").and_then(serde_json::Value::as_str))
-        .map(str::to_owned)
+    let desktop = Desktop::fresh();
+    let enabled = desktop.enabled_outputs()?;
+    enabled
+        .iter()
+        .find(|output| output.focused)
+        .or_else(|| enabled.first())
+        .map(|output| output.name.clone())
         .ok_or_else(|| anyhow::anyhow!("Umbriel reports no enabled output to record"))
 }
 
@@ -1259,17 +1290,17 @@ fn recording_area(
     window_id: Option<String>,
 ) -> anyhow::Result<(capture_target::RecordingArea, String)> {
     if let Some(id) = window_id {
-        let placement = ipc::window_placement(&id)?;
+        let placement = placement::window_placement(&Desktop::fresh(), &id)?;
         if !placement.shown_on_screen {
             return Err(anyhow::anyhow!(
                 "window {id} is not on screen; a recording captures a screen area, so switch to \
                  its workspace first or record a monitor"
             ));
         }
-        let description = format!("the screen area of window {id} ({})", placement.geometry);
+        let description = format!("the screen area of window {id} ({})", placement.geometry());
         return Ok((
             capture_target::RecordingArea::Region {
-                geometry: placement.geometry,
+                geometry: placement.geometry(),
             },
             description,
         ));
@@ -1300,12 +1331,7 @@ impl UmbrielServer {
         area: &screen::Area,
         shot: &screen::Capture,
     ) -> handles::RememberedCapture {
-        let listed = |command: &str| {
-            ipc::query(command)
-                .ok()
-                .and_then(|listing| listing.as_array().cloned())
-                .unwrap_or_default()
-        };
+        let desktop = Desktop::fresh();
         let captured = handles::CapturedArea::taken(
             area,
             placement::Rect {
@@ -1315,8 +1341,8 @@ impl UmbrielServer {
                 height: i64::from(shot.screen_height),
             },
             (shot.encoded_width, shot.encoded_height),
-            &listed("windows"),
-            &listed("outputs"),
+            desktop.windows().unwrap_or_default(),
+            desktop.outputs().unwrap_or_default(),
         );
         handles::RememberedCapture {
             handle: self
@@ -1336,8 +1362,12 @@ impl UmbrielServer {
             .expect("capture handles lock")
             .recall(handle)
             .map_err(refusal)?;
-        let windows = ipc::windows().map_err(failed)?;
-        if let Some(reason) = captured.stale_because(&windows, &ipc::listed("outputs")) {
+        let desktop = Desktop::fresh();
+        let stale = captured.stale_because(
+            desktop.windows().map_err(failed)?,
+            desktop.outputs().map_err(failed)?,
+        );
+        if let Some(reason) = stale {
             return Err(refusal(format!(
                 "capture {} is stale: {reason}; take a new screenshot",
                 handle.trim()
@@ -1345,8 +1375,8 @@ impl UmbrielServer {
         }
         let (screen_x, screen_y) = captured.screen_point(x, y).map_err(refusal)?;
         if let handles::Covered::Window { window_id, .. } = &captured.covered {
-            let placement = ipc::window_placement(window_id).map_err(failed)?;
-            refuse_unreachable_point(window_id, &placement, screen_x, screen_y)?;
+            let placement = placement::window_placement(&desktop, window_id).map_err(failed)?;
+            refuse_unreachable_point(&desktop, window_id, &placement, screen_x, screen_y)?;
         }
         Ok((screen_x as i32, screen_y as i32))
     }
@@ -1394,11 +1424,14 @@ impl UmbrielServer {
             });
         }
         let ask_length = purpose == Purpose::Recording && seconds.is_none();
-        let choices = capture_target::capture_choices(
-            &ipc::listed("outputs"),
-            &ipc::listed("windows"),
-            purpose,
-        );
+        let choices = {
+            let desktop = Desktop::fresh();
+            capture_target::capture_choices(
+                desktop.outputs().map_err(failed)?,
+                desktop.windows().map_err(failed)?,
+                purpose,
+            )
+        };
         match approval::ask_what_to_capture(peer, purpose, &choices, ask_length)
             .await
             .map_err(failed)?
@@ -1566,15 +1599,11 @@ impl UmbrielServer {
         &self,
         Parameters(filter): Parameters<WindowFilter>,
     ) -> Result<String, ErrorData> {
-        let all = ipc::listing("windows")
-            .map_err(failed)?
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let known = workspaces_now(ipc::listing)?;
+        let desktop = Desktop::followed();
+        let known = workspaces_of(&desktop)?;
         let wanted_workspaces: Option<Vec<String>> = match &filter.workspace {
             Some(wanted) => Some(
-                workspaces::matching(wanted, filter.output.as_deref(), &known)
+                workspaces::matching(wanted, filter.output.as_deref(), known)
                     .map_err(|reason| ErrorData::invalid_params(reason, None))?
                     .into_iter()
                     .map(|workspace| workspace.id.clone())
@@ -1582,38 +1611,38 @@ impl UmbrielServer {
             ),
             None => None,
         };
-        let kept: Vec<_> =
-            all.into_iter()
-                .filter(|entry| {
-                    let field = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or("");
-                    wanted_workspaces
+        let text = |field: &Option<String>| field.as_deref().unwrap_or_default().to_owned();
+        let kept: Vec<&desktop::Window> = desktop
+            .windows()
+            .map_err(failed)?
+            .iter()
+            .filter(|window| {
+                wanted_workspaces
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| *id == text(&window.workspace)))
+                    && filter
+                        .output
                         .as_ref()
-                        .is_none_or(|ids| ids.iter().any(|id| id == field("workspace")))
-                        && filter
-                            .output
-                            .as_ref()
-                            .is_none_or(|wanted| field("output") == wanted)
-                        && filter.app_id.as_ref().is_none_or(|wanted| {
-                            field("app_id").eq_ignore_ascii_case(wanted.trim())
-                        })
-                        && filter.pid.is_none_or(|wanted| {
-                            entry.get("pid").and_then(serde_json::Value::as_i64) == Some(wanted)
-                        })
-                })
-                .collect();
+                        .is_none_or(|wanted| text(&window.output) == *wanted)
+                    && filter.app_id.as_ref().is_none_or(|wanted| {
+                        text(&window.app_id).eq_ignore_ascii_case(wanted.trim())
+                    })
+                    && filter.pid.is_none_or(|wanted| window.pid == Some(wanted))
+            })
+            .collect();
         let keyboard_holder = seat::keyboard_holder_now();
         let keyboard_focus = keyboard_holder.window_id();
-        let outputs = ipc::listing("outputs")
-            .ok()
-            .and_then(|outputs| outputs.as_array().cloned())
-            .unwrap_or_default();
+        let outputs = desktop.outputs().unwrap_or_default();
+        let shown = if filter.detail.unwrap_or(false) {
+            kept.iter().map(|window| window.raw.clone()).collect()
+        } else {
+            kept.iter()
+                .map(|window| listing::brief_window(window, keyboard_focus, outputs))
+                .collect()
+        };
         as_pretty_json(with_positions(
-            listing::shown(
-                serde_json::Value::Array(kept),
-                filter.detail.unwrap_or(false),
-                |window| listing::brief_window(window, keyboard_focus, &outputs),
-            ),
-            &known,
+            serde_json::Value::Array(shown),
+            known,
             "workspace",
             "workspace_position",
         ))
@@ -1623,9 +1652,15 @@ impl UmbrielServer {
         description = "List this desktop's workspaces (ws) with monitor, index, layout, window count and focus. Each monitor has its own numbered workspaces. id is Umbriel's workspace id, which does not always match the position; position gives the monitor and index, such as \"DP-1:2\"."
     )]
     fn list_workspaces(&self) -> Result<String, ErrorData> {
-        let listing = ipc::listing("workspaces").map_err(failed)?;
-        let known = workspaces_now(|_| Ok(listing.clone()))?;
-        as_pretty_json(with_positions(listing, &known, "id", "position"))
+        let desktop = Desktop::followed();
+        let listing =
+            serde_json::Value::Array(desktop.workspace_listing().map_err(failed)?.to_vec());
+        as_pretty_json(with_positions(
+            listing,
+            workspaces_of(&desktop)?,
+            "id",
+            "position",
+        ))
     }
 
     #[tool(
@@ -1636,7 +1671,12 @@ impl UmbrielServer {
         Parameters(request): Parameters<DetailRequest>,
     ) -> Result<String, ErrorData> {
         as_pretty_json(listing::shown(
-            ipc::listing("outputs").map_err(failed)?,
+            serde_json::Value::Array(
+                Desktop::followed()
+                    .output_listing()
+                    .map_err(failed)?
+                    .to_vec(),
+            ),
             request.detail.unwrap_or(false),
             listing::brief_output,
         ))
@@ -1649,13 +1689,20 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<DetailRequest>,
     ) -> Result<String, ErrorData> {
-        let focused = ipc::focused_window().map_err(failed)?;
-        let outputs = ipc::listed("outputs");
+        let desktop = Desktop::fresh();
+        let focused = desktop.focused_window_reply().map_err(failed)?.clone();
+        let outputs = desktop.outputs().unwrap_or_default();
         let keyboard_holder = seat::keyboard_holder_now();
         as_pretty_json(listing::shown(
             focused,
             request.detail.unwrap_or(false),
-            |window| listing::brief_window(window, keyboard_holder.window_id(), &outputs),
+            |window| {
+                listing::brief_window(
+                    &desktop::Window::read(window),
+                    keyboard_holder.window_id(),
+                    outputs,
+                )
+            },
         ))
     }
 
@@ -1670,7 +1717,12 @@ impl UmbrielServer {
         description = "List layer-shell surfaces such as bars, panels and wallpapers, with their geometry in logical pixels."
     )]
     fn list_layers(&self) -> Result<String, ErrorData> {
-        as_pretty_json(ipc::listing("layers").map_err(failed)?)
+        as_pretty_json(serde_json::Value::Array(
+            Desktop::followed()
+                .layer_listing()
+                .map_err(failed)?
+                .to_vec(),
+        ))
     }
 
     #[tool(
@@ -1758,7 +1810,7 @@ impl UmbrielServer {
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
         let workspace = resolved_workspace(&target)?;
-        let window_id = chosen_or_focused_window(None, "nothing would move")?;
+        let window_id = chosen_or_focused_window(&Desktop::fresh(), None, "nothing would move")?;
         acted_and_checked(
             on_resolved_workspace("window-move-to-workspace", &workspace),
             checks::Expectation::WindowOnWorkspace {
@@ -1778,17 +1830,10 @@ impl UmbrielServer {
         if let Some(id) = &guard.window_id {
             require_keyboard_focus(id, "nothing was toggled")?;
         }
-        let window_id = chosen_or_focused_window(None, "nothing was toggled")?;
-        let was = checks::Seen::asked()
-            .flag(&window_id, "fullscreen")
-            .unwrap_or(false);
-        acted_and_checked(
+        checked_toggle(
+            None,
             actions::CompositorAction::plain("window-toggle-fullscreen"),
-            checks::Expectation::WindowFlagFlipped {
-                window_id,
-                flag: "fullscreen",
-                was,
-            },
+            checks::WindowFlag::Fullscreen,
         )
     }
 
@@ -1797,21 +1842,13 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        let window_id =
-            chosen_or_focused_window(target.window_id.as_deref(), "nothing was toggled")?;
-        let was = checks::Seen::asked()
-            .flag(&window_id, "floating")
-            .unwrap_or(false);
-        acted_and_checked(
+        checked_toggle(
+            target.window_id.as_deref(),
             actions::CompositorAction::on_window(
                 "window-toggle-floating",
                 target.window_id.as_deref(),
             ),
-            checks::Expectation::WindowFlagFlipped {
-                window_id,
-                flag: "floating",
-                was,
-            },
+            checks::WindowFlag::Floating,
         )
     }
 
@@ -1834,9 +1871,15 @@ impl UmbrielServer {
                 ));
             }
         };
-        let window_id = chosen_or_focused_window(None, "nothing was resized")?;
+        let desktop = Desktop::fresh();
+        let window_id = chosen_or_focused_window(&desktop, None, "nothing was resized")?;
         let action = actions::CompositorAction::by_delta(verb, request.delta);
-        match checks::Seen::asked().size(&window_id) {
+        let size = desktop
+            .window(&window_id)
+            .ok()
+            .flatten()
+            .and_then(checks::size);
+        match size {
             Some(was) => acted_and_checked(
                 action,
                 checks::Expectation::WindowResized { window_id, was },
@@ -1853,7 +1896,11 @@ impl UmbrielServer {
         Parameters(request): Parameters<LayoutRequest>,
     ) -> Result<String, ErrorData> {
         let action = actions::CompositorAction::set_layout(&request.mode);
-        let focused_workspace = checks::Seen::asked().focused_workspace().cloned();
+        let focused_workspace = Desktop::fresh()
+            .workspaces()
+            .ok()
+            .and_then(|workspaces| workspaces.iter().find(|workspace| workspace.focused))
+            .cloned();
         match focused_workspace {
             Some(workspace) => acted_and_checked(
                 action,
@@ -1869,7 +1916,7 @@ impl UmbrielServer {
     #[tool(description = "Toggle the workspace overview.")]
     fn toggle_overview(&self) -> Result<String, ErrorData> {
         let action = actions::CompositorAction::plain("overview-toggle");
-        match checks::Seen::asked().overview_open {
+        match Desktop::fresh().overview_open() {
             Some(open) => acted_and_checked(action, checks::Expectation::OverviewOpen(!open)),
             None => acted_unchecked(action),
         }
@@ -1911,10 +1958,10 @@ impl UmbrielServer {
                 ipc::perform_text(&request.action).map_err(failed)
             });
         }
-        let before = checks::Seen::asked();
+        let before = Desktop::taken_now();
         ipc::perform_text(&request.action).map_err(failed)?;
-        let (_, after) = checks::wait_until(checks::ACTION_WAIT, |seen| {
-            !what_changed(&before, seen).is_empty()
+        let (_, after) = checks::wait_until(checks::ACTION_WAIT, |desktop| {
+            !what_changed(&before, desktop).is_empty()
         });
         let changed = what_changed(&before, &after);
         Ok(if changed.is_empty() {
@@ -2211,8 +2258,9 @@ impl UmbrielServer {
             })?;
             let (x, y) = shot.screen_point(best.center_x, best.center_y);
             if let screen::Area::Window(id) = &area {
-                let placement = ipc::window_placement(id).map_err(failed)?;
-                refuse_unreachable_point(id, &placement, x, y)?;
+                let desktop = Desktop::fresh();
+                let placement = placement::window_placement(&desktop, id).map_err(failed)?;
+                refuse_unreachable_point(&desktop, id, &placement, x, y)?;
             }
             let pointed_at = PointedAt::at((x as i32, y as i32));
             move_pointer_to(x as i32, y as i32)?;

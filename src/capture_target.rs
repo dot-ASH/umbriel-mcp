@@ -1,5 +1,5 @@
+use crate::desktop::{Output, Window};
 use anyhow::{Result, anyhow};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const WHOLE_SCREEN: &str = "screen";
@@ -34,21 +34,11 @@ pub enum RecordingArea {
     Region { geometry: String },
 }
 
-fn text<'a>(entry: &'a Value, key: &str) -> &'a str {
-    entry.get(key).and_then(Value::as_str).unwrap_or_default()
-}
-
-fn size_of(output: &Value) -> String {
-    let dimension = |key: &str| {
-        output
-            .get("logical_size")
-            .and_then(|size| size.get(key))
-            .and_then(Value::as_i64)
-    };
-    match (dimension("width"), dimension("height")) {
-        (Some(width), Some(height)) => format!(" ({width}x{height})"),
-        _ => String::new(),
-    }
+fn size_of(output: &Output) -> String {
+    output
+        .area
+        .map(|area| format!(" ({}x{})", area.width, area.height))
+        .unwrap_or_default()
 }
 
 fn shortened(title: &str) -> String {
@@ -59,25 +49,25 @@ fn shortened(title: &str) -> String {
     format!("{}…", kept.trim_end())
 }
 
-fn window_title(window: &Value) -> String {
-    let title = match text(window, "title") {
-        "" => text(window, "app_id"),
+fn window_title(window: &Window) -> String {
+    let app_id = window.app_id.as_deref().unwrap_or_default();
+    let title = match window.title.as_deref().unwrap_or_default() {
+        "" => app_id,
         title => title,
     };
-    let hidden = if window.get("visible").and_then(Value::as_bool) == Some(false) {
-        ", not shown now"
-    } else {
+    let hidden = if window.visible {
         ""
+    } else {
+        ", not shown now"
     };
     format!(
-        "Window: {} ({}, workspace {}{hidden})",
+        "Window: {} ({app_id}, workspace {}{hidden})",
         shortened(title),
-        text(window, "app_id"),
-        text(window, "workspace")
+        window.workspace.as_deref().unwrap_or_default()
     )
 }
 
-pub fn capture_choices(outputs: &[Value], windows: &[Value], purpose: Purpose) -> Vec<Choice> {
+pub fn capture_choices(outputs: &[Output], windows: &[Window], purpose: Purpose) -> Vec<Choice> {
     let mut choices = Vec::new();
     if purpose == Purpose::Screenshot {
         choices.push(Choice {
@@ -85,31 +75,25 @@ pub fn capture_choices(outputs: &[Value], windows: &[Value], purpose: Purpose) -
             title: "Whole screen (all monitors)".to_owned(),
         });
     }
-    let monitor_label = match purpose {
+    let output_label = match purpose {
         Purpose::Screenshot => "Monitor",
         Purpose::Recording => "Whole monitor",
     };
     for output in outputs
         .iter()
-        .filter(|output| output.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter(|output| output.enabled && !output.name.is_empty())
     {
-        let name = text(output, "name");
-        if name.is_empty() {
-            continue;
-        }
         choices.push(Choice {
-            value: format!("{OUTPUT_PREFIX}{name}"),
-            title: format!("{monitor_label} {name}{}", size_of(output)),
+            value: format!("{OUTPUT_PREFIX}{}", output.name),
+            title: format!("{output_label} {}{}", output.name, size_of(output)),
         });
     }
     for window in windows {
-        let id = text(window, "id");
-        let shown = window.get("visible").and_then(Value::as_bool) != Some(false);
-        if id.is_empty() || (purpose == Purpose::Recording && !shown) {
+        if window.id.is_empty() || (purpose == Purpose::Recording && !window.visible) {
             continue;
         }
         choices.push(Choice {
-            value: format!("{WINDOW_PREFIX}{id}"),
+            value: format!("{WINDOW_PREFIX}{}", window.id),
             title: window_title(window),
         });
     }
@@ -241,28 +225,40 @@ mod tests {
         RecordingArea, capture_choices, choices_for_the_model, human_duration, parse_choice,
         recorder_arguments, utc_stamp, videos_directory,
     };
-    use serde_json::{Value, json};
+    use crate::desktop::Desktop;
+    use serde_json::json;
     use std::path::{Path, PathBuf};
 
-    fn outputs() -> Vec<Value> {
-        json!([
-            {"name": "HDMI-A-1", "enabled": true, "logical_size": {"width": 1920, "height": 1080}},
-            {"name": "DP-1", "enabled": true, "logical_size": {"width": 2560, "height": 1440}},
-            {"name": "eDP-1", "enabled": false, "logical_size": {"width": 1920, "height": 1200}}
+    fn desktop() -> Desktop {
+        Desktop::from_listings(&[
+            (
+                "outputs",
+                json!([
+                    {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+                     "logical_size": {"width": 1920, "height": 1080}},
+                    {"name": "DP-1", "position": {"x": 1920, "y": 0},
+                     "logical_size": {"width": 2560, "height": 1440}},
+                    {"name": "eDP-1", "enabled": false, "position": {"x": 4480, "y": 0},
+                     "logical_size": {"width": 1920, "height": 1200}}
+                ]),
+            ),
+            (
+                "windows",
+                json!([
+                    {"id": "aaa", "title": "Figma", "app_id": "figma-linux-next", "workspace": "HDMI-A-1:4", "visible": false},
+                    {"id": "bbb", "title": "~/Projects/umbriel-mcp — a very long terminal title that keeps going on", "app_id": "kitty", "workspace": "DP-1:1", "visible": true}
+                ]),
+            ),
         ])
-        .as_array()
-        .unwrap()
-        .clone()
     }
 
-    fn windows() -> Vec<Value> {
-        json!([
-            {"id": "aaa", "title": "Figma", "app_id": "figma-linux-next", "workspace": "HDMI-A-1:4", "visible": false},
-            {"id": "bbb", "title": "~/Projects/umbriel-mcp — a very long terminal title that keeps going on", "app_id": "kitty", "workspace": "DP-1:1", "visible": true}
-        ])
-        .as_array()
-        .unwrap()
-        .clone()
+    fn choices_for(purpose: Purpose) -> Vec<Choice> {
+        let desktop = desktop();
+        capture_choices(
+            desktop.outputs().unwrap(),
+            desktop.windows().unwrap(),
+            purpose,
+        )
     }
 
     fn values(choices: &[Choice]) -> Vec<&str> {
@@ -270,8 +266,8 @@ mod tests {
     }
 
     #[test]
-    fn screenshots_offer_the_whole_screen_each_enabled_monitor_and_every_window() {
-        let choices = capture_choices(&outputs(), &windows(), Purpose::Screenshot);
+    fn screenshots_offer_the_whole_screen_each_enabled_output_and_every_window() {
+        let choices = choices_for(Purpose::Screenshot);
 
         assert_eq!(
             values(&choices),
@@ -293,7 +289,7 @@ mod tests {
 
     #[test]
     fn long_window_titles_are_shortened() {
-        let choices = capture_choices(&outputs(), &windows(), Purpose::Screenshot);
+        let choices = choices_for(Purpose::Screenshot);
         let terminal = &choices[4].title;
 
         assert!(terminal.chars().count() < 110, "{terminal}");
@@ -302,8 +298,8 @@ mod tests {
     }
 
     #[test]
-    fn recordings_offer_monitors_and_only_windows_that_are_on_screen() {
-        let choices = capture_choices(&outputs(), &windows(), Purpose::Recording);
+    fn recordings_offer_outputs_and_only_windows_that_are_on_screen() {
+        let choices = choices_for(Purpose::Recording);
 
         assert_eq!(
             values(&choices),
@@ -329,7 +325,7 @@ mod tests {
 
     #[test]
     fn the_model_gets_the_choices_with_the_arguments_for_each() {
-        let choices = capture_choices(&outputs(), &windows(), Purpose::Screenshot);
+        let choices = choices_for(Purpose::Screenshot);
         let text = choices_for_the_model(&choices);
 
         assert!(
