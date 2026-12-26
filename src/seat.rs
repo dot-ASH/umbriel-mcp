@@ -70,6 +70,13 @@ impl KeyboardHolder {
         }
     }
 
+    pub fn who_holds_it(&self) -> String {
+        match self {
+            KeyboardHolder::Nobody => "no window has it".to_owned(),
+            other => format!("{} has it", other.describe()),
+        }
+    }
+
     pub fn why_nothing_else_can_take_it(&self) -> Option<&'static str> {
         match self {
             KeyboardHolder::LockScreen => Some(
@@ -173,7 +180,15 @@ pub fn keyboard_holder_now() -> KeyboardHolder {
     keyboard_holder_on(&Desktop::fresh(), session_lock())
 }
 
-fn keyboard_holder_on(desktop: &Desktop, lock: SessionLock) -> KeyboardHolder {
+pub fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    characters
+        .next()
+        .map(|first| first.to_uppercase().chain(characters).collect())
+        .unwrap_or_default()
+}
+
+pub fn keyboard_holder_on(desktop: &Desktop, lock: SessionLock) -> KeyboardHolder {
     if lock == SessionLock::Locked {
         return KeyboardHolder::LockScreen;
     }
@@ -288,15 +303,6 @@ pub fn why_nothing_changed(block: &InputBlock, watched: Watched, outputs: &[Outp
         .to_owned()
 }
 
-pub fn input_block_now() -> InputBlock {
-    let desktop = Desktop::fresh();
-    input_block(
-        session_lock(),
-        desktop.overview_open(),
-        desktop.layers().unwrap_or_default(),
-    )
-}
-
 fn focus_follows_mouse(config_text: &str) -> Option<bool> {
     let config: toml_edit::DocumentMut = config_text.parse().ok()?;
     let follows_mouse = config
@@ -310,6 +316,19 @@ fn focus_follows_mouse(config_text: &str) -> Option<bool> {
 pub fn focus_follows_mouse_in_user_config() -> Option<bool> {
     let (_, config_text) = crate::config_edit::load_user_config().ok()?;
     focus_follows_mouse(&config_text)
+}
+
+pub fn why_focus_did_not_move(holder: &KeyboardHolder, pointer_was_warped: bool) -> String {
+    if let Some(reason) = holder.why_nothing_else_can_take_it() {
+        return format!("{}.", capitalized(reason));
+    }
+    if !pointer_was_warped && focus_follows_mouse_in_user_config() == Some(true) {
+        return "Focus follows the mouse on this desktop, so the window under the pointer takes \
+                focus back as soon as the pointer moves; call focus_window with warp_cursor: \
+                true to put the pointer on the window as well."
+            .to_owned();
+    }
+    "A menu, dialog or panel may be holding focus.".to_owned()
 }
 
 pub const NOT_REPORTED_BY_UMBRIEL: &[&str] = &[

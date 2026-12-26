@@ -16,6 +16,10 @@ _Avoid_: monitor (in names), screen, display
 An action umbriel-mcp sends to Umbriel and then confirms in the Desktop, answering with what changed or, when nothing did, with the state that held instead.
 _Avoid_: verified action, acted
 
+**Config change**:
+A request to alter the user's Umbriel config, which is checked against Umbriel's schema, prepared, and only written after the user approves it.
+_Avoid_: edit, modification
+
 **Desktop extent**:
 The smallest rectangle around every enabled output, in logical pixels. It is the area the pointer can reach and a whole-screen capture covers; an output switched off to save power still counts.
 _Avoid_: layout, screen size

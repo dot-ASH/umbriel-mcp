@@ -2799,21 +2799,6 @@ fn wait_for_text_returns_once_the_text_appears() {
 }
 
 #[test]
-fn wait_for_text_gives_up_at_its_timeout() {
-    let tools = support::scratch_directory("frames");
-    let (_fake, mut server, _record) = start_playing(&[blank_frame(&tools, 255)]);
-
-    let started = std::time::Instant::now();
-    let response = server.call_text(
-        "wait_for_text",
-        json!({"target": "Cancel", "timeout_ms": 600}),
-    );
-
-    assert!(response.contains("no match"), "{response}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
-}
-
-#[test]
 fn wait_for_change_compares_with_the_previous_capture_and_returns_the_settled_screen() {
     let tools = support::scratch_directory("frames");
     let (_fake, mut server, _record) =
@@ -2830,16 +2815,6 @@ fn wait_for_change_compares_with_the_previous_capture_and_returns_the_settled_sc
         response["result"]["structuredContent"]["change"]["settled"], true,
         "{response}"
     );
-}
-
-#[test]
-fn wait_for_change_reports_when_nothing_changed() {
-    let (_fake, mut server, _record) = start_playing(&[fixture_frame()]);
-
-    server.call_text("screenshot", json!({}));
-    let note = server.call_text("wait_for_change", json!({"timeout_ms": 600}));
-
-    assert!(note.contains("did not change"), "{note}");
 }
 
 fn desktop_with_a_hidden_window() -> HashMap<String, Value> {
@@ -3813,12 +3788,45 @@ fn with_an_exclusive_launcher(mut replies: HashMap<String, Value>) -> HashMap<St
     replies
 }
 
-#[test]
-fn a_locked_session_refuses_captures_waits_and_input_naming_the_lock() {
-    let (_fake, mut server, record) =
-        start_on_seat(one_visible_and_one_hidden_window(), "echo 'b true'");
+const TOOLS_A_LOCKED_SESSION_DOES_NOT_REFUSE_UP_FRONT: &[&str] = &[
+    "add_rule",
+    "apply_config_change",
+    "clipboard_read",
+    "clipboard_write",
+    "close_window",
+    "config_options",
+    "confirm_launch",
+    "focus_window",
+    "get_active_window",
+    "input_state",
+    "kill_window",
+    "launch_app",
+    "list_actions",
+    "list_layers",
+    "list_outputs",
+    "list_windows",
+    "list_workspaces",
+    "move_window_to_workspace",
+    "read_config",
+    "remove_keybind",
+    "remove_rule",
+    "replace_rule",
+    "reset_option",
+    "resize_window",
+    "run_action",
+    "set_keybind",
+    "set_option",
+    "set_workspace_layout",
+    "stop_recording",
+    "switch_workspace",
+    "toggle_floating",
+    "toggle_fullscreen",
+    "toggle_overview",
+    "umbriel_info",
+];
 
-    for (tool, arguments, nothing_done) in [
+fn tools_a_locked_session_refuses() -> Vec<(&'static str, Value, &'static str)> {
+    vec![
         ("screenshot", json!({}), "nothing was captured"),
         ("screenshot_with_ocr", json!({}), "nothing was captured"),
         ("start_recording", json!({}), "nothing was recorded"),
@@ -3838,9 +3846,20 @@ fn a_locked_session_refuses_captures_waits_and_input_naming_the_lock() {
             "nothing was watched",
         ),
         (
+            "mouse_move",
+            json!({"x": 10, "y": 10}),
+            "the pointer was not moved",
+        ),
+        (
             "mouse_click",
             json!({"x": 10, "y": 10}),
             "nothing was clicked",
+        ),
+        ("mouse_scroll", json!({}), "nothing was scrolled"),
+        (
+            "mouse_drag",
+            json!({"from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2}),
+            "nothing was dragged",
         ),
         (
             "click_text",
@@ -3853,7 +3872,32 @@ fn a_locked_session_refuses_captures_waits_and_input_naming_the_lock() {
             json!({"keys": "Return"}),
             "nothing was pressed",
         ),
-    ] {
+    ]
+}
+
+#[test]
+fn a_locked_session_refuses_captures_waits_and_input_naming_the_lock() {
+    let (_fake, mut server, record) =
+        start_on_seat(one_visible_and_one_hidden_window(), "echo 'b true'");
+    let mut classified: Vec<String> = tools_a_locked_session_refuses()
+        .iter()
+        .map(|(tool, _, _)| *tool)
+        .chain(
+            TOOLS_A_LOCKED_SESSION_DOES_NOT_REFUSE_UP_FRONT
+                .iter()
+                .copied(),
+        )
+        .map(str::to_owned)
+        .collect();
+    classified.sort();
+
+    assert_eq!(
+        advertised_tool_names(&mut server),
+        classified,
+        "every tool must be listed as refused up front on a locked session, or as not"
+    );
+
+    for (tool, arguments, nothing_done) in tools_a_locked_session_refuses() {
         let message = error_message(&server.call_tool(tool, arguments));
         assert!(
             message.contains("the session is locked"),

@@ -458,6 +458,19 @@ pub struct PreparedChange {
 }
 
 impl PreparedChange {
+    #[cfg(test)]
+    pub fn for_tests(summary: &str) -> PreparedChange {
+        PreparedChange {
+            config_file: PathBuf::new(),
+            original: String::new(),
+            new_text: String::new(),
+            summary: summary.to_owned(),
+            change: format!("+ {summary}"),
+            caution: None,
+            always_ask_because: None,
+        }
+    }
+
     pub fn asking_every_time_because(mut self, reason: Option<&str>) -> Self {
         self.always_ask_because = reason.map(str::to_owned);
         self

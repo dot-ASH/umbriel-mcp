@@ -310,8 +310,8 @@ fn caution_for(list: &str, fields: &[(String, Value)]) -> Option<String> {
     }
 }
 
-pub fn fields_for(list: &str, rule: &Json) -> Result<Vec<(String, Value)>> {
-    checked_fields(&crate::compositor::schema_options()?, list.trim(), rule)
+pub fn fields_for_in(options: &[Json], list: &str, rule: &Json) -> Result<Vec<(String, Value)>> {
+    checked_fields(options, list.trim(), rule)
 }
 
 pub fn prepare_add(list: &str, fields: Vec<(String, Value)>) -> Result<Option<PreparedChange>> {
