@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (0.5.1)
+
+### Changed
+
+- While the session is locked, every tool that acts or captures is refused before it runs,
+  with an error naming the tool, saying the session is locked and that nothing was done. The
+  read-only listings and `stop_recording` still answer while locked. Previously only
+  captures, waits and input were refused, and their errors used a per-tool "nothing was …"
+  phrase instead.
+- `type_text` and `key_press` without `window_id` are refused when no window or layer surface
+  holds the keyboard, instead of sending keys to nothing or to the lock screen.
+
 ## 0.5.0 (2026-12-26)
 
 ### Breaking

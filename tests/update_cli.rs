@@ -148,6 +148,7 @@ fn installed_copy(folder: &Path) -> PathBuf {
     std::fs::create_dir_all(folder).unwrap();
     let executable = folder.join("umbriel-mcp");
     std::fs::copy(env!("CARGO_BIN_EXE_umbriel-mcp"), &executable).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
     executable
 }
 

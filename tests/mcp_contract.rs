@@ -3,7 +3,10 @@ mod support;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use support::{FakeUmbriel, Focus, McpProcess, Protocol, error_message, text_content};
+use support::{
+    FakeUmbriel, Focus, McpProcess, Protocol, call_and_confirm_launch, error_message, launch_code,
+    text_content,
+};
 
 fn canned_replies() -> HashMap<String, Value> {
     HashMap::from([
@@ -2908,6 +2911,24 @@ fn typing_is_refused_when_umbriel_remembers_a_window_that_does_not_hold_the_keyb
 }
 
 #[test]
+fn typing_without_a_window_is_refused_when_no_surface_holds_the_keyboard() {
+    let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
+    let mut server = start_with_logind(&fake, "exit 1");
+
+    let typed = server.call_tool("type_text", json!({"text": "hello"}));
+    let pressed = server.call_tool("key_press", json!({"keys": "Return"}));
+
+    for response in [typed, pressed] {
+        let message = error_message(&response);
+        assert!(
+            message.contains("usually means the screen is locked"),
+            "{message}"
+        );
+        assert!(message.contains("pass window_id"), "{message}");
+    }
+}
+
+#[test]
 fn a_locked_session_is_named_and_focus_window_does_not_try_to_focus() {
     let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
     let mut server = start_with_logind(&fake, "echo 'b true'");
@@ -3565,20 +3586,6 @@ fn scrolling_and_dragging_inside_a_window_use_coordinates_relative_to_it() {
     assert!(error_message(&hidden).contains("not on screen"), "{hidden}");
 }
 
-fn launch_code(response: &Value) -> Option<String> {
-    let text = response["result"]["content"][0]["text"].as_str()?;
-    let after = text.split("confirmation \"").nth(1)?;
-    Some(after.split('"').next()?.to_owned())
-}
-
-fn call_and_confirm_launch(server: &mut McpProcess, tool: &str, arguments: Value) -> Value {
-    let previewed = server.call_tool(tool, arguments);
-    match launch_code(&previewed) {
-        Some(code) => server.call_tool("confirm_launch", json!({"confirmation": code})),
-        None => previewed,
-    }
-}
-
 fn start_launcher(approval_reply: Option<Value>) -> (FakeUmbriel, McpProcess) {
     let fake = FakeUmbriel::start(canned_replies());
     let capabilities = if approval_reply.is_some() {
@@ -3763,9 +3770,17 @@ fn start_on_seat(
 ) -> (FakeUmbriel, McpProcess, std::path::PathBuf) {
     let fake = FakeUmbriel::start(replies);
     let tools = fake_tools_directory(None, None);
+    fake_umbriel_cli(&tools);
     let record = grim_playing(&tools, &[fixture_frame()]);
     let logind = support::logind_reporting(busctl_body);
     let runtime = support::scratch_directory("no-display");
+    let config_home = support::scratch_directory("seat-config");
+    std::fs::create_dir_all(config_home.join("umbriel")).expect("create config folder");
+    std::fs::write(
+        config_home.join("umbriel/config.toml"),
+        "[input.focus]\nfollows_mouse = true\n",
+    )
+    .expect("write config");
     let path = format!("{}:{}:/usr/bin", logind.display(), tools.display());
     let server = McpProcess::start_with_environment(
         &fake.path,
@@ -3774,6 +3789,7 @@ fn start_on_seat(
             ("PATH", path.as_ref()),
             ("WAYLAND_DISPLAY", "umbriel-mcp-test-no-display".as_ref()),
             ("XDG_RUNTIME_DIR", runtime.as_os_str()),
+            ("XDG_CONFIG_HOME", config_home.as_os_str()),
         ],
     );
     (fake, server, record)
@@ -3788,124 +3804,112 @@ fn with_an_exclusive_launcher(mut replies: HashMap<String, Value>) -> HashMap<St
     replies
 }
 
-const TOOLS_A_LOCKED_SESSION_DOES_NOT_REFUSE_UP_FRONT: &[&str] = &[
-    "add_rule",
-    "apply_config_change",
-    "clipboard_read",
-    "clipboard_write",
-    "close_window",
+const TOOLS_ALLOWED_WHILE_LOCKED: &[&str] = &[
     "config_options",
-    "confirm_launch",
-    "focus_window",
     "get_active_window",
     "input_state",
-    "kill_window",
-    "launch_app",
     "list_actions",
     "list_layers",
     "list_outputs",
     "list_windows",
     "list_workspaces",
-    "move_window_to_workspace",
     "read_config",
+    "stop_recording",
+    "umbriel_info",
+];
+
+const TOOLS_REFUSED_WHILE_LOCKED: &[&str] = &[
+    "add_rule",
+    "apply_config_change",
+    "click_text",
+    "clipboard_read",
+    "clipboard_write",
+    "close_window",
+    "confirm_launch",
+    "find_text_on_screen",
+    "focus_window",
+    "key_press",
+    "kill_window",
+    "launch_app",
+    "mouse_click",
+    "mouse_drag",
+    "mouse_move",
+    "mouse_scroll",
+    "move_window_to_workspace",
     "remove_keybind",
     "remove_rule",
     "replace_rule",
     "reset_option",
     "resize_window",
     "run_action",
+    "screenshot",
+    "screenshot_with_ocr",
     "set_keybind",
     "set_option",
     "set_workspace_layout",
-    "stop_recording",
+    "start_recording",
     "switch_workspace",
     "toggle_floating",
     "toggle_fullscreen",
     "toggle_overview",
-    "umbriel_info",
+    "type_text",
+    "wait_for_change",
+    "wait_for_text",
 ];
 
-fn tools_a_locked_session_refuses() -> Vec<(&'static str, Value, &'static str)> {
-    vec![
-        ("screenshot", json!({}), "nothing was captured"),
-        ("screenshot_with_ocr", json!({}), "nothing was captured"),
-        ("start_recording", json!({}), "nothing was recorded"),
-        (
-            "find_text_on_screen",
-            json!({"target": "Save"}),
-            "nothing was searched",
-        ),
-        (
-            "wait_for_change",
-            json!({"timeout_ms": 600}),
-            "nothing was watched",
-        ),
-        (
-            "wait_for_text",
-            json!({"target": "Save", "timeout_ms": 600}),
-            "nothing was watched",
-        ),
-        (
-            "mouse_move",
-            json!({"x": 10, "y": 10}),
-            "the pointer was not moved",
-        ),
-        (
-            "mouse_click",
-            json!({"x": 10, "y": 10}),
-            "nothing was clicked",
-        ),
-        ("mouse_scroll", json!({}), "nothing was scrolled"),
-        (
-            "mouse_drag",
-            json!({"from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2}),
-            "nothing was dragged",
-        ),
-        (
-            "click_text",
-            json!({"target": "Save"}),
-            "nothing was clicked",
-        ),
-        ("type_text", json!({"text": "hi"}), "nothing was typed"),
-        (
-            "key_press",
-            json!({"keys": "Return"}),
-            "nothing was pressed",
-        ),
-    ]
-}
-
 #[test]
-fn a_locked_session_refuses_captures_waits_and_input_naming_the_lock() {
-    let (_fake, mut server, record) =
-        start_on_seat(one_visible_and_one_hidden_window(), "echo 'b true'");
-    let mut classified: Vec<String> = tools_a_locked_session_refuses()
+fn a_locked_session_refuses_every_tool_that_acts_and_names_the_lock_and_the_tool() {
+    let mut replies = canned_replies();
+    replies.extend(compositor_state_replies());
+    let (fake, mut server, record) = start_on_seat(replies, "echo 'b true'");
+    let mut classified: Vec<String> = TOOLS_REFUSED_WHILE_LOCKED
         .iter()
-        .map(|(tool, _, _)| *tool)
-        .chain(
-            TOOLS_A_LOCKED_SESSION_DOES_NOT_REFUSE_UP_FRONT
-                .iter()
-                .copied(),
-        )
-        .map(str::to_owned)
+        .chain(TOOLS_ALLOWED_WHILE_LOCKED.iter())
+        .map(|tool| (*tool).to_owned())
         .collect();
     classified.sort();
 
     assert_eq!(
         advertised_tool_names(&mut server),
         classified,
-        "every tool must be listed as refused up front on a locked session, or as not"
+        "every tool must be classified as refused while locked, or as allowed"
     );
 
-    for (tool, arguments, nothing_done) in tools_a_locked_session_refuses() {
-        let message = error_message(&server.call_tool(tool, arguments));
+    for tool in TOOLS_REFUSED_WHILE_LOCKED {
+        let message = error_message(&server.call_tool(tool, json!({})));
+        assert!(message.contains(*tool), "{tool} should be named: {message}");
         assert!(
             message.contains("the session is locked"),
             "{tool}: {message}"
         );
-        assert!(message.contains(nothing_done), "{tool}: {message}");
+        assert!(message.contains("nothing was done"), "{tool}: {message}");
     }
+    assert!(
+        compositor_actions(&fake).is_empty(),
+        "a locked session sent compositor actions: {:?}",
+        compositor_actions(&fake)
+    );
     assert!(!record.exists(), "grim ran while the session was locked");
+
+    for tool in TOOLS_ALLOWED_WHILE_LOCKED {
+        let response = server.call_tool(tool, json!({}));
+        if *tool == "stop_recording" {
+            let message = if support::is_tool_error(&response) {
+                error_message(&response)
+            } else {
+                text_content(&response)
+            };
+            assert!(
+                !message.contains("the session is locked"),
+                "{tool} should still answer while locked: {message}"
+            );
+        } else {
+            assert!(
+                response.get("result").is_some() && !support::is_tool_error(&response),
+                "{tool} should answer while locked: {response}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -4180,7 +4184,7 @@ fn a_wait_that_ends_on_a_locked_session_is_an_error_naming_the_lock() {
     let counter = support::scratch_directory("lock-count").join("calls");
     let busctl = format!(
         "n=$(( $(cat '{0}' 2>/dev/null || echo 0) + 1 )); echo \"$n\" > '{0}'; \
-         if [ \"$n\" -le 1 ]; then echo 'b false'; else echo 'b true'; fi",
+         if [ \"$n\" -le 2 ]; then echo 'b false'; else echo 'b true'; fi",
         counter.display()
     );
     let (_fake, mut server, _record) = start_on_seat(one_visible_and_one_hidden_window(), &busctl);

@@ -315,6 +315,13 @@ separate from the one for config changes, and a new session asks again.
 
 ## Tools
 
+While the session is locked, every tool that acts or captures is refused before it runs:
+input and pointer tools, window and workspace control, program launches, config changes,
+clipboard access, screenshots, OCR, waits and starting a recording. Only `list_windows`,
+`list_workspaces`, `list_outputs`, `list_layers`, `get_active_window`, `input_state`,
+`umbriel_info`, `list_actions`, `config_options`, `read_config` and `stop_recording` still
+answer.
+
 **Inspection** — `list_windows`, `list_workspaces`, `list_outputs`, `get_active_window`,
 `list_layers`, `input_state`. Window and monitor listings are brief by default: id, app, title, place, size,
 workspace and `has_keyboard_focus` for windows; name, position, size, current mode, scale and
@@ -350,7 +357,8 @@ where it was meant to go:
 
 - `type_text`, `key_press` and `toggle_fullscreen` take a `window_id`: if that window does not
   have keyboard focus, nothing is done and the error names what has it, including the lock
-  screen.
+  screen. Without `window_id`, `type_text` and `key_press` are refused when no window or layer
+  surface holds the keyboard.
 - `focus_window` refuses at once while the session is locked or a layer surface holds the
   keyboard exclusively. When focus does not arrive, it says why; with focus following the
   mouse, the window under the pointer can take focus straight back, and `warp_cursor: true`

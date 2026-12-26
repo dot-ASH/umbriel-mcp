@@ -613,9 +613,10 @@ fn capture_terminal_output(title: &str, interact: impl FnOnce(&mut McpProcess)) 
     ));
     let command = format!("kitty --title={title} -e sh -c 'cat > {}'", path.display());
     let mut mcp = McpProcess::start_live();
-    let launched = mcp.call_tool("launch_app", json!({"command":command}));
+    let launched =
+        support::call_and_confirm_launch(&mut mcp, "launch_app", json!({"command":command}));
     assert!(
-        launched.get("result").is_some(),
+        launched.get("result").is_some() && !support::is_tool_error(&launched),
         "launch_app failed: {launched}"
     );
 

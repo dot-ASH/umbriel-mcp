@@ -151,6 +151,14 @@ fn refused(reason: String) -> ErrorData {
     ErrorData::invalid_request(reason, None)
 }
 
+fn locked_session_refusal(tool: &str) -> String {
+    format!(
+        "`{tool}` cannot run while the session is locked, so nothing was done. The lock screen \
+         holds the keyboard and your windows are hidden behind it; ask the user to unlock first. \
+         Read-only tools such as input_state and list_windows still work."
+    )
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WindowFilter {
     /// Also include every field Umbriel reports (effects, tabs, scratchpad and so on); omit for
@@ -2008,6 +2016,10 @@ impl ServerHandler for UmbrielServer {
         if let Err(reason) = self.profile.permit_tool(&request.name) {
             return Ok(marked_as_error(refused(reason)));
         }
+        if profile::refused_while_locked(&tool) && seat::session_lock() == seat::SessionLock::Locked
+        {
+            return Ok(marked_as_error(refused(locked_session_refusal(&tool))));
+        }
         let server = self.clone();
         let outcome = tokio::spawn(async move {
             let tool_call = ToolCallContext::new(&server, request, context);
@@ -2123,7 +2135,7 @@ mod tests {
             .collect();
         let mut classified: Vec<String> = TOOL_ACCESS
             .iter()
-            .map(|(name, _)| (*name).to_owned())
+            .map(|(name, _, _)| (*name).to_owned())
             .collect();
         advertised.sort();
         classified.sort();

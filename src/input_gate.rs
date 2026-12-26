@@ -53,6 +53,21 @@ impl Reading {
         ))
     }
 
+    pub fn require_keyboard_holder(&self, nothing_done: &str) -> Result<(), ErrorData> {
+        match self.keyboard_holder() {
+            KeyboardHolder::Nobody => Err(ErrorData::invalid_params(
+                format!(
+                    "no window or layer surface holds the keyboard, so {nothing_done}. That \
+                     usually means the screen is locked: ask the user to unlock it, call \
+                     focus_window first, or pass window_id to act only when a window has focus; \
+                     input_state says what holds the keyboard now."
+                ),
+                None,
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub fn why_nothing_changed(&self, area: &Area) -> String {
         let watched = match area {
             Area::Window(id) => seat::Watched::Window {
@@ -97,7 +112,7 @@ impl InputEntry<'_> {
             Some(window_id) => self
                 .reading
                 .require_keyboard_focus(window_id, self.nothing_done),
-            None => Ok(()),
+            None => self.reading.require_keyboard_holder(self.nothing_done),
         }
     }
 }
@@ -276,6 +291,11 @@ mod tests {
                 "keyboard_interactivity": "exclusive", "mapped": true}])
     }
 
+    fn focused_launcher() -> Value {
+        json!([{"namespace": "launcher", "output": "DP-1", "layer": "overlay",
+                "keyboard_interactivity": "exclusive", "mapped": true, "focused": true}])
+    }
+
     fn clear() -> Reading {
         Reading::new(SessionLock::Unlocked, desktop(json!([]), false, "editor"))
     }
@@ -397,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn a_named_window_must_hold_the_keyboard_and_no_window_named_needs_no_check() {
+    fn a_named_window_must_hold_the_keyboard_and_typing_without_one_needs_a_holder() {
         let gate = gate_reading(clear);
         let typing_into = |window_id: Option<&str>| {
             gate.input("nothing was typed", |entry| {
@@ -415,6 +435,49 @@ mod tests {
                  it), so nothing was typed. Call focus_window first."
             ),
             "{refusal}"
+        );
+    }
+
+    #[test]
+    fn typing_without_a_window_is_refused_when_nothing_holds_the_keyboard() {
+        fn nobody() -> Reading {
+            Reading::new(SessionLock::Unlocked, desktop(json!([]), false, ""))
+        }
+        let gate = gate_reading(nobody);
+
+        let refusal = gate
+            .input("nothing was typed", |entry| {
+                entry.require_keyboard_focus(None)?;
+                Ok("typed".to_owned())
+            })
+            .unwrap_err()
+            .message;
+
+        assert!(refusal.contains("nothing was typed"), "{refusal}");
+        assert!(
+            refusal.contains("usually means the screen is locked"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("pass window_id"), "{refusal}");
+    }
+
+    #[test]
+    fn typing_without_a_window_goes_to_the_layer_holding_the_keyboard() {
+        let gate = gate_reading(|| {
+            Reading::new(
+                SessionLock::Unlocked,
+                desktop(focused_launcher(), false, "editor"),
+            )
+        });
+
+        let typed = gate.input("nothing was typed", |entry| {
+            entry.require_keyboard_focus(None)?;
+            Ok("typed".to_owned())
+        });
+
+        assert!(
+            typed.as_deref().is_ok_and(|text| text.starts_with("typed")),
+            "{typed:?}"
         );
     }
 
