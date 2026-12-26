@@ -4059,7 +4059,7 @@ fn capture_metadata_gives_each_covered_monitors_logical_size_and_scale() {
     let shot = server.call_tool("screenshot", json!({"window_id": "editor"}));
 
     assert_eq!(
-        shot["result"]["structuredContent"]["monitors"],
+        shot["result"]["structuredContent"]["outputs"],
         json!([{"name": "DP-1", "scale": 2.0,
                 "logical": {"x": 1920, "y": 0, "width": 1920, "height": 1080}}]),
         "{shot}"

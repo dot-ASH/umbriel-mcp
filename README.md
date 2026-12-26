@@ -112,7 +112,7 @@ planned; this section will switch to `yay -S umbriel-mcp-bin` once it is publish
 
    ```sh
    arch=$(uname -m)   # x86_64 or aarch64
-   tag=v0.4.4
+   tag=v0.5.0
    base="https://github.com/dot-ASH/umbriel-mcp/releases/download/$tag"
    curl -LO "$base/umbriel-mcp-$tag-$arch-linux.tar.gz"
    curl -LO "$base/SHA256SUMS"
@@ -516,8 +516,10 @@ nothing matches, `find_text_on_screen`, `click_text` and `wait_for_text` list up
 closest texts with their screen boxes, how alike they are, and OCR's confidence.
 
 Windows, workspaces, outputs and layers are followed through Umbriel's event stream while the
-server runs, so listing them needs no round trip to the compositor. An Umbriel without the
-event stream, or a stream that keeps dropping, is asked directly on every call instead.
+server runs, so `list_workspaces`, `list_outputs`, `list_layers` and the window list itself come
+from the stream. `list_windows` and `get_active_window` still ask Umbriel who holds the keyboard
+when the stream does not say. An Umbriel without the event stream, or a stream that keeps
+dropping, is asked directly on every call instead.
 `umbriel-mcp doctor` checks whether Umbriel offers the stream; it cannot see what an
 already-running server is using. Checking an action's effect always asks Umbriel directly.
 

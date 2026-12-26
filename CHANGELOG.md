@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.5.0)
+## 0.5.0 (2026-12-26)
 
 ### Breaking
 
@@ -26,7 +26,8 @@
   `window-move-to-workspace-silent`, `column-move-to-workspace`, `window-toggle-floating`,
   `window-toggle-fullscreen`, the four `window-modify-*` resizes, `workspace-set-layout`,
   `overview-toggle`, `window-close` and `window-kill` like the dedicated tools, in either action
-  syntax, and always sends them exactly as written. For the silent move, the column move and the
+  syntax, and always sends them exactly as written. A move or resize that names another window
+  with `--window` is left to the report below, because those actions act on the focused window. For the silent move, the column move and the
   resizes this replaces the earlier `sent …: windows changed` report with a checked result. Other
   actions return `sent <action>: <what> changed`, or say that nothing visible changed in windows
   (a changed title does not count), workspaces or the overview within 1 s and that it cannot

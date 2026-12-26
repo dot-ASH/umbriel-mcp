@@ -350,7 +350,7 @@ pub fn capture_facts(
         .as_millis() as u64;
     let mut facts = serde_json::json!({
         "capture": remembered.handle,
-        "monitors": remembered.output_facts(),
+        "outputs": remembered.output_facts(),
         "area": area_facts(area),
         "image_width": shot.encoded_width,
         "image_height": shot.encoded_height,
