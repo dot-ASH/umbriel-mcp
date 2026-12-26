@@ -38,33 +38,38 @@ impl Reading {
         if holder.window_id() == Some(window_id) {
             return Ok(());
         }
-        let advice = match holder.why_nothing_else_can_take_it() {
-            Some(reason) => format!("{}.", seat::capitalized(reason)),
-            None => "Call focus_window first. If focus moved without you, the user may be using \
-                     the desktop: ask them before taking over."
-                .to_owned(),
-        };
         Err(ErrorData::invalid_params(
             format!(
-                "window {window_id} does not have keyboard focus ({}), so {nothing_done}. {advice}",
-                holder.who_holds_it()
+                "window {window_id} does not have keyboard focus ({}), so {nothing_done}. {}",
+                holder.who_holds_it(),
+                self.focus_advice(&holder)
             ),
             None,
         ))
     }
 
     pub fn require_keyboard_holder(&self, nothing_done: &str) -> Result<(), ErrorData> {
-        match self.keyboard_holder() {
-            KeyboardHolder::Nobody => Err(ErrorData::invalid_params(
-                format!(
-                    "no window or layer surface holds the keyboard, so {nothing_done}. That \
-                     usually means the screen is locked: ask the user to unlock it, call \
-                     focus_window first, or pass window_id to act only when a window has focus; \
-                     input_state says what holds the keyboard now."
-                ),
-                None,
-            )),
-            _ => Ok(()),
+        let holder = self.keyboard_holder();
+        if !matches!(holder, KeyboardHolder::Nobody) {
+            return Ok(());
+        }
+        Err(ErrorData::invalid_params(
+            format!(
+                "no window or layer surface holds the keyboard, so {nothing_done}. {} \
+                 To act on one window, pass window_id when a window has focus, or call \
+                 focus_window first; input_state says what holds the keyboard now.",
+                self.focus_advice(&holder)
+            ),
+            None,
+        ))
+    }
+
+    fn focus_advice(&self, holder: &KeyboardHolder) -> String {
+        match holder.why_nothing_else_can_take_it() {
+            Some(reason) => format!("{}.", seat::capitalized(reason)),
+            None => "Call focus_window first. If focus moved without you, the user may be using \
+                     the desktop: ask them before taking over."
+                .to_owned(),
         }
     }
 
@@ -107,7 +112,7 @@ impl InputEntry<'_> {
         &self.reading.desktop
     }
 
-    pub fn require_keyboard_focus(&self, window_id: Option<&str>) -> Result<(), ErrorData> {
+    pub fn require_keyboard_target(&self, window_id: Option<&str>) -> Result<(), ErrorData> {
         match window_id {
             Some(window_id) => self
                 .reading
@@ -152,22 +157,21 @@ pub enum Captured<T> {
     NothingTaken(T),
 }
 
+fn reading_after_entry_lock_check() -> Reading {
+    Reading::new(SessionLock::Unlocked, Desktop::fresh())
+}
+
 pub struct Gate<TakeReading: Fn() -> Reading> {
     take_reading: TakeReading,
+    fresh_reading: Option<fn() -> Reading>,
 }
 
 impl Gate<fn() -> Reading> {
     pub fn live() -> Gate<fn() -> Reading> {
         Gate {
-            take_reading: Reading::now,
+            take_reading: reading_after_entry_lock_check,
+            fresh_reading: Some(Reading::now),
         }
-    }
-}
-
-fn refusing_a_locked_session(reading: Reading, nothing_done: &str) -> Result<Reading, ErrorData> {
-    match reading.block.refusal(nothing_done) {
-        Some(message) => Err(ErrorData::invalid_request(message, None)),
-        None => Ok(reading),
     }
 }
 
@@ -191,8 +195,11 @@ fn noted_capture<T: Noted>(captured: Captured<T>, block: &InputBlock) -> T {
 }
 
 impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
-    fn entered(&self, nothing_done: &str) -> Result<Reading, ErrorData> {
-        refusing_a_locked_session((self.take_reading)(), nothing_done)
+    fn reading_after_acting(&self) -> Reading {
+        match self.fresh_reading {
+            Some(read) => read(),
+            None => (self.take_reading)(),
+        }
     }
 
     pub fn input(
@@ -200,7 +207,7 @@ impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
         nothing_done: &str,
         act: impl FnOnce(&InputEntry) -> Result<String, ErrorData>,
     ) -> Result<String, ErrorData> {
-        let reading = self.entered(nothing_done)?;
+        let reading = (self.take_reading)();
         let outcome = act(&InputEntry {
             reading: &reading,
             nothing_done,
@@ -213,42 +220,38 @@ impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
         nothing_done: &str,
         act: impl FnOnce(&InputEntry) -> Result<String, ErrorData>,
     ) -> Result<String, ErrorData> {
-        let reading = self.entered(nothing_done)?;
+        let reading = (self.take_reading)();
         let outcome = act(&InputEntry {
             reading: &reading,
             nothing_done,
         })
-        .map(|done| format!("{done}. {}", (self.take_reading)().focus_report()));
+        .map(|done| format!("{done}. {}", self.reading_after_acting().focus_report()));
         noted_outcome(outcome, &reading.block)
     }
 
     pub fn capture_now<T: Noted>(
         &self,
-        nothing_done: &str,
         capture: impl FnOnce() -> Result<Captured<T>, ErrorData>,
     ) -> Result<T, ErrorData> {
-        let block = self.entered(nothing_done)?.block;
+        let block = (self.take_reading)().block;
         Ok(noted_capture(capture()?, &block))
     }
 
     pub async fn capture<T: Noted>(
         &self,
-        nothing_done: &str,
         capture: impl Future<Output = Result<Captured<T>, ErrorData>>,
     ) -> Result<T, ErrorData> {
-        let block = self.entered(nothing_done)?.block;
+        let block = (self.take_reading)().block;
         Ok(noted_capture(capture.await?, &block))
     }
 
     pub async fn wait<Outcome, T: Noted>(
         &self,
-        nothing_done: &str,
         waiting: impl Future<Output = Result<Outcome, ErrorData>>,
         report: impl FnOnce(Outcome, &Reading) -> Result<T, ErrorData>,
     ) -> Result<T, ErrorData> {
-        drop(self.entered(nothing_done)?);
         let outcome = waiting.await?;
-        let reading_after_wait = (self.take_reading)();
+        let reading_after_wait = self.reading_after_acting();
         if reading_after_wait.block.locked {
             return Err(ErrorData::invalid_request(
                 "the session locked during the wait, so the screen shows the lock screen and \
@@ -268,7 +271,7 @@ mod tests {
     use crate::seat::SessionLock;
     use rmcp::model::{CallToolResult, ContentBlock};
     use serde_json::{Value, json};
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     fn desktop(layers: Value, overview_open: bool, active_window: &str) -> Desktop {
         Desktop::from_listings(&[
@@ -311,6 +314,7 @@ mod tests {
     fn gate_reading(reading: fn() -> Reading) -> Gate<impl Fn() -> Reading> {
         Gate {
             take_reading: reading,
+            fresh_reading: None,
         }
     }
 
@@ -322,54 +326,12 @@ mod tests {
                 taken.set(turn + 1);
                 readings[turn]()
             },
+            fresh_reading: None,
         }
     }
 
     const OVERVIEW_NOTE: &str = "In the way: the workspace overview is open, so the screen shows \
                                  it rather than the windows, and clicks and keys go to it.";
-
-    #[tokio::test]
-    async fn a_locked_session_refuses_every_kind_before_the_work_runs() {
-        let gate = gate_reading(locked);
-        let ran = RefCell::new(Vec::new());
-        let run = |kind: &'static str| ran.borrow_mut().push(kind);
-
-        let refusals = [
-            gate.input("nothing was typed", |_| {
-                run("input");
-                Ok(String::new())
-            }),
-            gate.input_reporting_focus("nothing was typed", |_| {
-                run("reporting input");
-                Ok(String::new())
-            }),
-            gate.capture_now("nothing was typed", || {
-                run("capture now");
-                Ok(Captured::Taken(String::new()))
-            }),
-            gate.capture("nothing was typed", async {
-                run("capture");
-                Ok(Captured::Taken(String::new()))
-            })
-            .await,
-            gate.wait(
-                "nothing was typed",
-                async {
-                    run("waiting");
-                    Ok(())
-                },
-                |(), _| Ok(String::new()),
-            )
-            .await,
-        ];
-
-        for refusal in refusals {
-            let message = refusal.unwrap_err().message;
-            assert!(message.contains("the session is locked"), "{message}");
-            assert!(message.contains("nothing was typed"), "{message}");
-        }
-        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
-    }
 
     #[test]
     fn input_results_and_input_errors_name_what_is_in_the_way() {
@@ -399,11 +361,9 @@ mod tests {
         };
 
         let taken = gate
-            .capture_now("nothing was captured", || Ok(Captured::Taken(structured())))
+            .capture_now(|| Ok(Captured::Taken(structured())))
             .unwrap();
-        let untaken = gate.capture_now("nothing was captured", || {
-            Ok(Captured::NothingTaken("pick a window".to_owned()))
-        });
+        let untaken = gate.capture_now(|| Ok(Captured::NothingTaken("pick a window".to_owned())));
 
         assert_eq!(taken.content.len(), 2);
         assert_eq!(
@@ -421,7 +381,7 @@ mod tests {
         let gate = gate_reading(clear);
         let typing_into = |window_id: Option<&str>| {
             gate.input("nothing was typed", |entry| {
-                entry.require_keyboard_focus(window_id)?;
+                entry.require_keyboard_target(window_id)?;
                 Ok("typed".to_owned())
             })
         };
@@ -447,7 +407,7 @@ mod tests {
 
         let refusal = gate
             .input("nothing was typed", |entry| {
-                entry.require_keyboard_focus(None)?;
+                entry.require_keyboard_target(None)?;
                 Ok("typed".to_owned())
             })
             .unwrap_err()
@@ -471,7 +431,7 @@ mod tests {
         });
 
         let typed = gate.input("nothing was typed", |entry| {
-            entry.require_keyboard_focus(None)?;
+            entry.require_keyboard_target(None)?;
             Ok("typed".to_owned())
         });
 
@@ -498,10 +458,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_that_locks_during_a_wait_is_an_error_and_nothing_is_reported() {
-        let gate = gate_reading_in_turn(vec![clear, locked]);
+        let gate = gate_reading_in_turn(vec![locked]);
 
         let outcome: Result<String, _> = gate
-            .wait("nothing was watched", async { Ok(()) }, |(), _| {
+            .wait(async { Ok(()) }, |(), _| {
                 panic!("a locked session must not be reported as a result")
             })
             .await;
@@ -515,19 +475,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_wait_reports_and_notes_the_desktop_read_after_waiting() {
-        let gate = gate_reading_in_turn(vec![clear, with_the_overview_open]);
+        let gate = gate_reading_in_turn(vec![with_the_overview_open]);
 
         let report = gate
-            .wait(
-                "nothing was watched",
-                async { Ok("seen") },
-                |outcome, after| {
-                    Ok(format!(
-                        "{outcome}: {}",
-                        after.why_nothing_changed(&Area::Window("chat".to_owned()))
-                    ))
-                },
-            )
+            .wait(async { Ok("seen") }, |outcome, after| {
+                Ok(format!(
+                    "{outcome}: {}",
+                    after.why_nothing_changed(&Area::Window("chat".to_owned()))
+                ))
+            })
             .await;
 
         assert_eq!(

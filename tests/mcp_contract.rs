@@ -3891,25 +3891,27 @@ fn a_locked_session_refuses_every_tool_that_acts_and_names_the_lock_and_the_tool
     );
     assert!(!record.exists(), "grim ran while the session was locked");
 
-    for tool in TOOLS_ALLOWED_WHILE_LOCKED {
+    for tool in TOOLS_ALLOWED_WHILE_LOCKED
+        .iter()
+        .copied()
+        .filter(|tool| *tool != "stop_recording")
+    {
         let response = server.call_tool(tool, json!({}));
-        if *tool == "stop_recording" {
-            let message = if support::is_tool_error(&response) {
-                error_message(&response)
-            } else {
-                text_content(&response)
-            };
-            assert!(
-                !message.contains("the session is locked"),
-                "{tool} should still answer while locked: {message}"
-            );
-        } else {
-            assert!(
-                response.get("result").is_some() && !support::is_tool_error(&response),
-                "{tool} should answer while locked: {response}"
-            );
-        }
+        assert!(
+            response.get("result").is_some() && !support::is_tool_error(&response),
+            "{tool} should answer while locked: {response}"
+        );
     }
+    let stopped = server.call_tool("stop_recording", json!({}));
+    let stopped_message = if support::is_tool_error(&stopped) {
+        error_message(&stopped)
+    } else {
+        text_content(&stopped)
+    };
+    assert!(
+        !stopped_message.contains("the session is locked"),
+        "stop_recording should still answer while locked: {stopped_message}"
+    );
 }
 
 #[test]
@@ -4184,7 +4186,7 @@ fn a_wait_that_ends_on_a_locked_session_is_an_error_naming_the_lock() {
     let counter = support::scratch_directory("lock-count").join("calls");
     let busctl = format!(
         "n=$(( $(cat '{0}' 2>/dev/null || echo 0) + 1 )); echo \"$n\" > '{0}'; \
-         if [ \"$n\" -le 2 ]; then echo 'b false'; else echo 'b true'; fi",
+         if [ \"$n\" -le 1 ]; then echo 'b false'; else echo 'b true'; fi",
         counter.display()
     );
     let (_fake, mut server, _record) = start_on_seat(one_visible_and_one_hidden_window(), &busctl);

@@ -226,17 +226,6 @@ pub struct InputBlock {
     pub notes: Vec<String>,
 }
 
-impl InputBlock {
-    pub fn refusal(&self, nothing_done: &str) -> Option<String> {
-        self.locked.then(|| {
-            format!(
-                "the session is locked, so the screen shows the lock screen and input would go \
-                 to it; {nothing_done}. Ask the user to unlock it."
-            )
-        })
-    }
-}
-
 pub fn input_block(
     lock: SessionLock,
     overview_open: Option<bool>,
@@ -493,17 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_session_blocks_and_explains_where_input_would_go() {
+    fn a_locked_session_sets_the_blocked_flag() {
         let block = super::input_block(super::SessionLock::Locked, Some(false), &[]);
 
         assert!(block.locked);
-        assert_eq!(
-            block.refusal("nothing was typed").as_deref(),
-            Some(
-                "the session is locked, so the screen shows the lock screen and input would go \
-                 to it; nothing was typed. Ask the user to unlock it."
-            )
-        );
     }
 
     #[test]
@@ -520,7 +502,6 @@ mod tests {
         );
 
         assert!(!block.locked);
-        assert_eq!(block.refusal("nothing was typed"), None);
         assert_eq!(
             block.notes,
             [

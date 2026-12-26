@@ -1278,7 +1278,7 @@ impl UmbrielServer {
     )]
     fn type_text(&self, Parameters(request): Parameters<TypeRequest>) -> Result<String, ErrorData> {
         input_gate::Gate::live().input_reporting_focus("nothing was typed", |entry| {
-            entry.require_keyboard_focus(request.window_id.as_deref())?;
+            entry.require_keyboard_target(request.window_id.as_deref())?;
             input::type_text(&request.text, request.delay_ms.unwrap_or(0)).map_err(failed)?;
             Ok(format!("typed {} characters", request.text.chars().count()))
         })
@@ -1289,7 +1289,7 @@ impl UmbrielServer {
     )]
     fn key_press(&self, Parameters(request): Parameters<KeyRequest>) -> Result<String, ErrorData> {
         input_gate::Gate::live().input_reporting_focus("nothing was pressed", |entry| {
-            entry.require_keyboard_focus(request.window_id.as_deref())?;
+            entry.require_keyboard_target(request.window_id.as_deref())?;
             input::press_keys(&request.keys).map_err(failed)?;
             Ok(format!("pressed {}", request.keys))
         })
@@ -1304,7 +1304,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         input_gate::Gate::live()
-            .capture("nothing was captured", async {
+            .capture(async {
                 let area = match self.area_to_capture(&peer, &request).await? {
                     Ok(area) => area,
                     Err(message) => return Ok(nothing_taken(message)),
@@ -1351,7 +1351,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         input_gate::Gate::live()
-            .capture("nothing was captured", async {
+            .capture(async {
                 let area = match self.area_to_capture(&peer, &request).await? {
                     Ok(area) => area,
                     Err(message) => return Ok(nothing_taken(message)),
@@ -1400,7 +1400,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<TextSearchRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        input_gate::Gate::live().capture_now("nothing was searched", || {
+        input_gate::Gate::live().capture_now(|| {
             let area = area_from(request.output, request.window_id, request.region)?;
             let sighting = self
                 .camera
@@ -1568,9 +1568,7 @@ impl UmbrielServer {
                 facts,
             ))
         };
-        input_gate::Gate::live()
-            .wait("nothing was watched", waiting, report)
-            .await
+        input_gate::Gate::live().wait(waiting, report).await
     }
 
     #[tool(
@@ -1693,9 +1691,7 @@ impl UmbrielServer {
                 facts,
             ))
         };
-        input_gate::Gate::live()
-            .wait("nothing was watched", waiting, report)
-            .await
+        input_gate::Gate::live().wait(waiting, report).await
     }
 
     #[tool(
@@ -1964,9 +1960,7 @@ impl UmbrielServer {
                 capture_target::human_duration(seconds)
             )))
         };
-        input_gate::Gate::live()
-            .capture("nothing was recorded", recording)
-            .await
+        input_gate::Gate::live().capture(recording).await
     }
 
     #[tool(description = "Stop the current screen recording and report where the video was saved.")]
@@ -2135,7 +2129,7 @@ mod tests {
             .collect();
         let mut classified: Vec<String> = TOOL_ACCESS
             .iter()
-            .map(|(name, _, _)| (*name).to_owned())
+            .map(|policy| policy.name.to_owned())
             .collect();
         advertised.sort();
         classified.sort();

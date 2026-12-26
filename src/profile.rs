@@ -44,77 +44,91 @@ pub enum WhileLocked {
     Allowed,
     Refused,
 }
-pub const TOOL_ACCESS: &[(&str, Access, WhileLocked)] = &[
-    ("list_windows", Access::Observe, WhileLocked::Allowed),
-    ("list_workspaces", Access::Observe, WhileLocked::Allowed),
-    ("list_outputs", Access::Observe, WhileLocked::Allowed),
-    ("get_active_window", Access::Observe, WhileLocked::Allowed),
-    ("list_layers", Access::Observe, WhileLocked::Allowed),
-    ("screenshot", Access::Observe, WhileLocked::Refused),
-    ("screenshot_with_ocr", Access::Observe, WhileLocked::Refused),
-    ("find_text_on_screen", Access::Observe, WhileLocked::Refused),
-    ("wait_for_text", Access::Observe, WhileLocked::Refused),
-    ("wait_for_change", Access::Observe, WhileLocked::Refused),
-    ("clipboard_read", Access::Observe, WhileLocked::Refused),
-    ("start_recording", Access::Observe, WhileLocked::Refused),
-    ("stop_recording", Access::Observe, WhileLocked::Allowed),
-    ("umbriel_info", Access::Observe, WhileLocked::Allowed),
-    ("list_actions", Access::Observe, WhileLocked::Allowed),
-    ("config_options", Access::Observe, WhileLocked::Allowed),
-    ("read_config", Access::Observe, WhileLocked::Allowed),
-    ("input_state", Access::Observe, WhileLocked::Allowed),
-    ("switch_workspace", Access::Control, WhileLocked::Refused),
-    ("focus_window", Access::Control, WhileLocked::Refused),
-    ("close_window", Access::Control, WhileLocked::Refused),
-    ("kill_window", Access::Control, WhileLocked::Refused),
-    (
+pub struct ToolPolicy {
+    pub name: &'static str,
+    pub access: Access,
+    pub while_locked: WhileLocked,
+}
+
+const fn tool(name: &'static str, access: Access, while_locked: WhileLocked) -> ToolPolicy {
+    ToolPolicy {
+        name,
+        access,
+        while_locked,
+    }
+}
+
+pub const TOOL_ACCESS: &[ToolPolicy] = &[
+    tool("list_windows", Access::Observe, WhileLocked::Allowed),
+    tool("list_workspaces", Access::Observe, WhileLocked::Allowed),
+    tool("list_outputs", Access::Observe, WhileLocked::Allowed),
+    tool("get_active_window", Access::Observe, WhileLocked::Allowed),
+    tool("list_layers", Access::Observe, WhileLocked::Allowed),
+    tool("screenshot", Access::Observe, WhileLocked::Refused),
+    tool("screenshot_with_ocr", Access::Observe, WhileLocked::Refused),
+    tool("find_text_on_screen", Access::Observe, WhileLocked::Refused),
+    tool("wait_for_text", Access::Observe, WhileLocked::Refused),
+    tool("wait_for_change", Access::Observe, WhileLocked::Refused),
+    tool("clipboard_read", Access::Observe, WhileLocked::Refused),
+    tool("start_recording", Access::Observe, WhileLocked::Refused),
+    tool("stop_recording", Access::Observe, WhileLocked::Allowed),
+    tool("umbriel_info", Access::Observe, WhileLocked::Allowed),
+    tool("list_actions", Access::Observe, WhileLocked::Allowed),
+    tool("config_options", Access::Observe, WhileLocked::Allowed),
+    tool("read_config", Access::Observe, WhileLocked::Allowed),
+    tool("input_state", Access::Observe, WhileLocked::Allowed),
+    tool("switch_workspace", Access::Control, WhileLocked::Refused),
+    tool("focus_window", Access::Control, WhileLocked::Refused),
+    tool("close_window", Access::Control, WhileLocked::Refused),
+    tool("kill_window", Access::Control, WhileLocked::Refused),
+    tool(
         "move_window_to_workspace",
         Access::Control,
         WhileLocked::Refused,
     ),
-    ("toggle_fullscreen", Access::Control, WhileLocked::Refused),
-    ("toggle_floating", Access::Control, WhileLocked::Refused),
-    ("resize_window", Access::Control, WhileLocked::Refused),
-    (
+    tool("toggle_fullscreen", Access::Control, WhileLocked::Refused),
+    tool("toggle_floating", Access::Control, WhileLocked::Refused),
+    tool("resize_window", Access::Control, WhileLocked::Refused),
+    tool(
         "set_workspace_layout",
         Access::Control,
         WhileLocked::Refused,
     ),
-    ("toggle_overview", Access::Control, WhileLocked::Refused),
-    ("run_action", Access::Control, WhileLocked::Refused),
-    ("mouse_move", Access::Control, WhileLocked::Refused),
-    ("mouse_click", Access::Control, WhileLocked::Refused),
-    ("mouse_scroll", Access::Control, WhileLocked::Refused),
-    ("mouse_drag", Access::Control, WhileLocked::Refused),
-    ("type_text", Access::Control, WhileLocked::Refused),
-    ("key_press", Access::Control, WhileLocked::Refused),
-    ("click_text", Access::Control, WhileLocked::Refused),
-    ("clipboard_write", Access::Control, WhileLocked::Refused),
-    ("set_keybind", Access::Control, WhileLocked::Refused),
-    ("remove_keybind", Access::Control, WhileLocked::Refused),
-    ("set_option", Access::Control, WhileLocked::Refused),
-    ("reset_option", Access::Control, WhileLocked::Refused),
-    ("apply_config_change", Access::Control, WhileLocked::Refused),
-    ("add_rule", Access::Control, WhileLocked::Refused),
-    ("replace_rule", Access::Control, WhileLocked::Refused),
-    ("remove_rule", Access::Control, WhileLocked::Refused),
-    ("launch_app", Access::Execute, WhileLocked::Refused),
-    ("confirm_launch", Access::Execute, WhileLocked::Refused),
+    tool("toggle_overview", Access::Control, WhileLocked::Refused),
+    tool("run_action", Access::Control, WhileLocked::Refused),
+    tool("mouse_move", Access::Control, WhileLocked::Refused),
+    tool("mouse_click", Access::Control, WhileLocked::Refused),
+    tool("mouse_scroll", Access::Control, WhileLocked::Refused),
+    tool("mouse_drag", Access::Control, WhileLocked::Refused),
+    tool("type_text", Access::Control, WhileLocked::Refused),
+    tool("key_press", Access::Control, WhileLocked::Refused),
+    tool("click_text", Access::Control, WhileLocked::Refused),
+    tool("clipboard_write", Access::Control, WhileLocked::Refused),
+    tool("set_keybind", Access::Control, WhileLocked::Refused),
+    tool("remove_keybind", Access::Control, WhileLocked::Refused),
+    tool("set_option", Access::Control, WhileLocked::Refused),
+    tool("reset_option", Access::Control, WhileLocked::Refused),
+    tool("apply_config_change", Access::Control, WhileLocked::Refused),
+    tool("add_rule", Access::Control, WhileLocked::Refused),
+    tool("replace_rule", Access::Control, WhileLocked::Refused),
+    tool("remove_rule", Access::Control, WhileLocked::Refused),
+    tool("launch_app", Access::Execute, WhileLocked::Refused),
+    tool("confirm_launch", Access::Execute, WhileLocked::Refused),
 ];
 
+fn policy_for(tool: &str) -> Option<&'static ToolPolicy> {
+    TOOL_ACCESS.iter().find(|policy| policy.name == tool)
+}
+
 fn access_for_tool(tool: &str) -> Access {
-    TOOL_ACCESS
-        .iter()
-        .find(|(name, _, _)| *name == tool)
-        .map(|(_, access, _)| *access)
+    policy_for(tool)
+        .map(|policy| policy.access)
         .unwrap_or(Access::Execute)
 }
 
 pub fn refused_while_locked(tool: &str) -> bool {
-    TOOL_ACCESS
-        .iter()
-        .find(|(name, _, _)| *name == tool)
-        .map(|(_, _, while_locked)| *while_locked == WhileLocked::Refused)
+    policy_for(tool)
+        .map(|policy| policy.while_locked == WhileLocked::Refused)
         .unwrap_or(true)
 }
 
@@ -277,7 +291,7 @@ mod tests {
 
     #[test]
     fn each_tool_is_classified_once() {
-        let mut names: Vec<&str> = TOOL_ACCESS.iter().map(|(name, _, _)| *name).collect();
+        let mut names: Vec<&str> = TOOL_ACCESS.iter().map(|policy| policy.name).collect();
         names.sort_unstable();
         let total = names.len();
         names.dedup();
@@ -286,12 +300,13 @@ mod tests {
 
     #[test]
     fn only_observation_tools_are_allowed_while_the_session_is_locked() {
-        for (name, access, while_locked) in TOOL_ACCESS {
-            if *while_locked == WhileLocked::Allowed {
+        for policy in TOOL_ACCESS {
+            if policy.while_locked == WhileLocked::Allowed {
                 assert_eq!(
-                    *access,
+                    policy.access,
                     Access::Observe,
-                    "{name} may act, so it cannot be allowed while locked"
+                    "{} may act, so it cannot be allowed while locked",
+                    policy.name
                 );
             }
         }
