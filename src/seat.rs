@@ -236,12 +236,18 @@ fn overview_open() -> Option<bool> {
 
 fn focus_follows_mouse(config_text: &str) -> Option<bool> {
     let config: toml_edit::DocumentMut = config_text.parse().ok()?;
-    let follows_mouse = config
+    let mode = config
         .get("input")
         .and_then(|input| input.get("focus"))
-        .and_then(|focus| focus.get("follows_mouse"))
-        .and_then(toml_edit::Item::as_bool);
-    Some(follows_mouse.unwrap_or(false))
+        .and_then(|focus| focus.get("follows_mouse"));
+    let Some(mode) = mode else {
+        return Some(false);
+    };
+    match mode.as_str()? {
+        "off" => Some(false),
+        "sloppy" | "always" => Some(true),
+        _ => None,
+    }
 }
 
 pub fn focus_follows_mouse_in_user_config() -> Option<bool> {
@@ -356,12 +362,24 @@ mod tests {
     }
 
     #[test]
-    fn focus_follows_mouse_is_read_from_the_config_and_defaults_to_off() {
+    fn focus_follows_mouse_is_read_from_its_mode_and_defaults_to_off() {
         assert_eq!(
-            focus_follows_mouse("[input.focus]\nfollows_mouse = true\n"),
+            focus_follows_mouse("[input.focus]\nfollows_mouse = \"sloppy\"\n"),
             Some(true)
         );
+        assert_eq!(
+            focus_follows_mouse("[input.focus]\nfollows_mouse = \"always\"\n"),
+            Some(true)
+        );
+        assert_eq!(
+            focus_follows_mouse("[input.focus]\nfollows_mouse = \"off\"\n"),
+            Some(false)
+        );
         assert_eq!(focus_follows_mouse("[layout]\ngap = 4\n"), Some(false));
+        assert_eq!(
+            focus_follows_mouse("[input.focus]\nfollows_mouse = \"sometimes\"\n"),
+            None
+        );
         assert_eq!(focus_follows_mouse("not = [valid"), None);
     }
 

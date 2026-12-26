@@ -56,16 +56,24 @@ impl Registration {
     }
 }
 
-fn server_arguments(profile: Option<Profile>) -> Vec<String> {
-    match profile {
+fn server_arguments(profile: Option<Profile>, allow_when_locked: bool) -> Vec<String> {
+    let mut arguments = match profile {
         Some(profile) => vec!["--profile".to_owned(), profile.to_string()],
         None => Vec::new(),
+    };
+    if allow_when_locked {
+        arguments.push("--allow-when-locked".to_owned());
     }
+    arguments
 }
 
-fn server_invocation(profile: Option<Profile>, server_command: &str) -> Vec<String> {
+fn server_invocation(
+    profile: Option<Profile>,
+    allow_when_locked: bool,
+    server_command: &str,
+) -> Vec<String> {
     std::iter::once(server_command.to_owned())
-        .chain(server_arguments(profile))
+        .chain(server_arguments(profile, allow_when_locked))
         .collect()
 }
 
@@ -73,8 +81,13 @@ fn pretty(value: serde_json::Value) -> String {
     serde_json::to_string_pretty(&value).expect("snippet is serializable")
 }
 
-pub fn plan(harness: Harness, profile: Option<Profile>, server_command: &str) -> Registration {
-    let invocation = server_invocation(profile, server_command);
+pub fn plan(
+    harness: Harness,
+    profile: Option<Profile>,
+    allow_when_locked: bool,
+    server_command: &str,
+) -> Registration {
+    let invocation = server_invocation(profile, allow_when_locked, server_command);
     let words = |prefix: &[&str]| -> Vec<String> {
         prefix
             .iter()
@@ -119,7 +132,7 @@ pub fn plan(harness: Harness, profile: Option<Profile>, server_command: &str) ->
                 json!({
                     "name": SERVER_NAME,
                     "command": server_command,
-                    "args": server_arguments(profile),
+                    "args": server_arguments(profile, allow_when_locked),
                 })
                 .to_string(),
             ],
@@ -160,7 +173,7 @@ pub fn plan(harness: Harness, profile: Option<Profile>, server_command: &str) ->
                 text: pretty(json!({
                     "mcpServers": { SERVER_NAME: {
                         "command": server_command,
-                        "args": server_arguments(profile),
+                        "args": server_arguments(profile, allow_when_locked),
                     }},
                 })),
                 follow_up: "Merge the \"umbriel\" entry into \"mcpServers\", then enable it under Cursor Settings > MCP.",
@@ -172,7 +185,7 @@ pub fn plan(harness: Harness, profile: Option<Profile>, server_command: &str) ->
             text: pretty(json!({
                 "context_servers": { SERVER_NAME: {
                     "command": server_command,
-                    "args": server_arguments(profile),
+                    "args": server_arguments(profile, allow_when_locked),
                 }},
             })),
             follow_up: "Merge the \"umbriel\" entry into \"context_servers\"; keep \"args\" even when empty or Zed rejects the whole file.",
@@ -348,8 +361,18 @@ fn install_pi_approval_dialog() -> Result<String> {
     ))
 }
 
-pub fn run(harness: Harness, profile: Option<Profile>, with_extension: bool) -> ExitCode {
-    let registration = plan(harness, profile, &server_command_for_registration());
+pub fn run(
+    harness: Harness,
+    profile: Option<Profile>,
+    allow_when_locked: bool,
+    with_extension: bool,
+) -> ExitCode {
+    let registration = plan(
+        harness,
+        profile,
+        allow_when_locked,
+        &server_command_for_registration(),
+    );
     let registered = execute(registration);
     let registered = match registered {
         Ok(()) if harness == Harness::Pi && with_extension => install_pi_approval_dialog()
@@ -368,9 +391,13 @@ pub fn run(harness: Harness, profile: Option<Profile>, with_extension: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Harness, Registration, SERVER_SUMMARY, Snippet, help_lists_subcommand, plan};
+    use super::{Harness, Registration, SERVER_SUMMARY, Snippet, help_lists_subcommand};
     use crate::profile::Profile;
     use serde_json::{Value, json};
+
+    fn plan(harness: Harness, profile: Option<Profile>, server_command: &str) -> Registration {
+        super::plan(harness, profile, false, server_command)
+    }
 
     fn delegated(harness: Harness, profile: Option<Profile>) -> (&'static str, Vec<String>) {
         match plan(harness, profile, "umbriel-mcp") {
@@ -532,6 +559,23 @@ mod tests {
     }
 
     #[test]
+    fn allow_when_locked_is_registered_alongside_the_profile() {
+        let (_, arguments) = super::plan(Harness::Pi, Some(Profile::Full), true, "umbriel-mcp")
+            .delegated_arguments();
+        assert!(
+            arguments.contains(&"--allow-when-locked".to_owned()),
+            "{arguments:?}"
+        );
+
+        let Registration::Snippet(Snippet { text, .. }) =
+            super::plan(Harness::Zed, None, true, "umbriel-mcp")
+        else {
+            panic!("zed prints a snippet");
+        };
+        assert!(text.contains("--allow-when-locked"), "{text}");
+    }
+
+    #[test]
     fn a_custom_server_command_path_is_used_everywhere() {
         let Registration::Snippet(Snippet { text, .. }) =
             plan(Harness::Zed, None, "/opt/tools/umbriel-mcp")
@@ -541,8 +585,8 @@ mod tests {
         assert!(text.contains("/opt/tools/umbriel-mcp"));
         let (_, arguments) = delegated(Harness::Opencode, None);
         assert_eq!(arguments.last().map(String::as_str), Some("umbriel-mcp"));
-        let (_, arguments) =
-            super::plan(Harness::Opencode, None, "/opt/tools/umbriel-mcp").delegated_arguments();
+        let (_, arguments) = super::plan(Harness::Opencode, None, false, "/opt/tools/umbriel-mcp")
+            .delegated_arguments();
         assert_eq!(
             arguments.last().map(String::as_str),
             Some("/opt/tools/umbriel-mcp")

@@ -51,10 +51,10 @@ fn first_screen_position(report: &str) -> (i64, i64) {
 fn ocr_reads_a_real_window_and_locates_its_text_on_screen() {
     let title = "umbriel-mcp-ocr-smoke";
     let command = format!(
-        "kitty --title={title} -o font_size=22 sh -c \"printf 'Umbriel OCR Probe\\n\\nSettings   Save   Cancel\\n\\nquick brown fox 12345\\n'; sleep 120\""
+        "kitty --title={title} -o font_size=32 sh -c \"printf 'Umbriel OCR Probe\\n\\nSettings   Save   Cancel\\n\\nquick brown fox 12345\\n'; sleep 120\""
     );
     let mut mcp = McpProcess::start_live();
-    mcp.call_text("launch_app", json!({"command":command}));
+    support::call_and_confirm_launch(&mut mcp, "launch_app", json!({"command":command}));
     let window = wait_for_window(&mut mcp, title);
     let window_id = window["id"].as_str().expect("window id").to_owned();
     mcp.call_text("focus_window", json!({"window_id":window_id}));

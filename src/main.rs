@@ -51,6 +51,53 @@ const DEFAULT_KEPT_BACKUPS: u32 = 5;
 const FOCUS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
+const TOOLS_ALLOWED_WHILE_LOCKED: &[&str] = &[
+    "config_options",
+    "get_active_window",
+    "input_state",
+    "list_actions",
+    "list_layers",
+    "list_outputs",
+    "list_windows",
+    "list_workspaces",
+    "read_config",
+    "stop_recording",
+    "umbriel_info",
+];
+
+fn refused_while_locked(tool: &str) -> Option<String> {
+    if TOOLS_ALLOWED_WHILE_LOCKED.contains(&tool) {
+        return None;
+    }
+    Some(format!(
+        "`{tool}` cannot run while the session is locked, so nothing was done. The lock screen \
+         holds the keyboard and your windows are hidden behind it; ask the user to unlock first. \
+         Read-only tools such as input_state and list_windows still work. If this server is meant \
+         to act on a locked session, start it with --allow-when-locked."
+    ))
+}
+
+fn require_keyboard_holder(nothing_done: &str) -> Result<(), ErrorData> {
+    let holder = seat::keyboard_holder_now();
+    if matches!(
+        holder,
+        seat::KeyboardHolder::Window { .. } | seat::KeyboardHolder::Layer { .. }
+    ) {
+        return Ok(());
+    }
+    let reason = holder
+        .why_nothing_else_can_take_it()
+        .unwrap_or("no surface holds the keyboard");
+    Err(ErrorData::invalid_params(
+        format!(
+            "{}. So {nothing_done}; pass window_id to act only when a particular window has the \
+             keyboard, and call input_state to see what holds it now.",
+            capitalized(reason)
+        ),
+        None,
+    ))
+}
+
 fn who_holds_it(holder: &seat::KeyboardHolder) -> String {
     match holder {
         seat::KeyboardHolder::Nobody => "no window has it".to_owned(),
@@ -772,6 +819,7 @@ struct LayoutRequest {
 #[derive(Clone)]
 struct UmbrielServer {
     profile: Profile,
+    allow_when_locked: bool,
     keep_backups: usize,
     pending_changes: Arc<approval::PendingChanges>,
     recorder: Arc<recording::Recorder>,
@@ -832,9 +880,10 @@ fn recording_area(
 }
 
 impl UmbrielServer {
-    fn new(profile: Profile, keep_backups: u32) -> Self {
+    fn new(profile: Profile, keep_backups: u32, allow_when_locked: bool) -> Self {
         Self {
             profile,
+            allow_when_locked,
             keep_backups: keep_backups as usize,
             pending_changes: Arc::default(),
             recorder: Arc::default(),
@@ -1397,8 +1446,9 @@ impl UmbrielServer {
         description = "Type literal text into the focused surface. Pass window_id to type only if that window has keyboard focus, so text never lands in another window. Reports where it went."
     )]
     fn type_text(&self, Parameters(request): Parameters<TypeRequest>) -> Result<String, ErrorData> {
-        if let Some(id) = &request.window_id {
-            require_keyboard_focus(id, "nothing was typed")?;
+        match &request.window_id {
+            Some(id) => require_keyboard_focus(id, "nothing was typed")?,
+            None => require_keyboard_holder("nothing was typed")?,
         }
         input::type_text(&request.text, request.delay_ms.unwrap_or(0)).map_err(failed)?;
         Ok(format!(
@@ -1412,8 +1462,9 @@ impl UmbrielServer {
         description = "Press a key chord such as ctrl+c, alt+Tab or Return. Pass window_id to press only if that window has keyboard focus. Reports which window has focus afterwards."
     )]
     fn key_press(&self, Parameters(request): Parameters<KeyRequest>) -> Result<String, ErrorData> {
-        if let Some(id) = &request.window_id {
-            require_keyboard_focus(id, "nothing was pressed")?;
+        match &request.window_id {
+            Some(id) => require_keyboard_focus(id, "nothing was pressed")?,
+            None => require_keyboard_holder("nothing was pressed")?,
         }
         input::press_keys(&request.keys).map_err(failed)?;
         Ok(format!("pressed {}. {}", request.keys, focus_report()))
@@ -2009,7 +2060,7 @@ impl UmbrielServer {
 
 #[tool_handler(
     name = "umbriel-mcp",
-    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come straight from Umbriel's IPC socket; use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus, and to mouse_click to click at coordinates inside that window. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
+    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come straight from Umbriel's IPC socket; use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus, and to mouse_click to click at coordinates inside that window. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask. If the session is locked, every tool that acts is refused and nothing happens; ask the user to unlock instead of retrying, and use input_state to confirm the lock."
 )]
 impl ServerHandler for UmbrielServer {
     async fn call_tool(
@@ -2018,6 +2069,12 @@ impl ServerHandler for UmbrielServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.profile.permit_tool(&request.name).map_err(refused)?;
+        if !self.allow_when_locked
+            && let Some(refusal) = refused_while_locked(&request.name)
+            && seat::session_lock() == seat::SessionLock::Locked
+        {
+            return Err(ErrorData::invalid_params(refusal, None));
+        }
         let tool = request.name.to_string();
         let server = self.clone();
         tokio::spawn(async move {
@@ -2039,6 +2096,11 @@ struct Cli {
     /// window control but cannot start programs, full allows everything
     #[arg(long, value_enum, default_value_t = Profile::Full)]
     profile: Profile,
+
+    /// Keep working while the screen is locked: input then lands on the lock screen, not in a
+    /// window, and captures can return window contents the lock screen hides
+    #[arg(long)]
+    allow_when_locked: bool,
 
     /// How many config backups to keep; older umbriel-mcp backups are deleted when a new one is
     /// written
@@ -2062,6 +2124,9 @@ enum Command {
         /// Restrict the registered server to this profile (default: no restriction)
         #[arg(long, value_enum)]
         profile: Option<Profile>,
+        /// Also register it with --allow-when-locked
+        #[arg(long)]
+        allow_when_locked: bool,
         /// For pi, do not install the extension that shows approval dialogs
         #[arg(long)]
         no_extension: bool,
@@ -2091,14 +2156,22 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         Some(Command::Install {
             harness,
             profile,
+            allow_when_locked,
             no_extension,
-        }) => return Ok(register::run(harness, profile, !no_extension)),
+        }) => {
+            return Ok(register::run(
+                harness,
+                profile,
+                allow_when_locked,
+                !no_extension,
+            ));
+        }
         Some(Command::Uninstall { yes, keep_binary }) => {
             return Ok(uninstall::run(yes, keep_binary));
         }
         None => {}
     }
-    let service = UmbrielServer::new(cli.profile, cli.keep_backups)
+    let service = UmbrielServer::new(cli.profile, cli.keep_backups, cli.allow_when_locked)
         .serve(stdio())
         .await?;
     service.waiting().await?;
@@ -2107,20 +2180,38 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::UmbrielServer;
-    use crate::profile::TOOL_ACCESS;
+    use super::{TOOLS_ALLOWED_WHILE_LOCKED, UmbrielServer};
+    use crate::profile::{Access, TOOL_ACCESS};
     use crate::register::SERVER_SUMMARY;
     use rmcp::ServerHandler;
 
     #[test]
     fn the_registration_summary_is_the_first_line_of_the_server_instructions() {
-        let instructions =
-            UmbrielServer::new(crate::profile::Profile::Full, super::DEFAULT_KEPT_BACKUPS)
-                .get_info()
-                .instructions
-                .expect("server instructions");
+        let instructions = UmbrielServer::new(
+            crate::profile::Profile::Full,
+            super::DEFAULT_KEPT_BACKUPS,
+            false,
+        )
+        .get_info()
+        .instructions
+        .expect("server instructions");
 
         assert_eq!(instructions.lines().next(), Some(SERVER_SUMMARY));
+    }
+
+    #[test]
+    fn only_observation_tools_are_allowed_while_locked() {
+        for tool in TOOLS_ALLOWED_WHILE_LOCKED {
+            let (_, access) = TOOL_ACCESS
+                .iter()
+                .find(|(name, _)| name == tool)
+                .unwrap_or_else(|| panic!("{tool} is not a tool with a classified access level"));
+            assert_eq!(
+                *access,
+                Access::Observe,
+                "{tool} may look, not act, so it cannot be allowed while locked"
+            );
+        }
     }
 
     #[test]

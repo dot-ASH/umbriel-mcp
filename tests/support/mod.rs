@@ -97,6 +97,20 @@ pub fn error_message(response: &Value) -> String {
         .to_owned()
 }
 
+pub fn launch_code(response: &Value) -> Option<String> {
+    let text = response["result"]["content"][0]["text"].as_str()?;
+    let after = text.split("confirmation \"").nth(1)?;
+    Some(after.split('"').next()?.to_owned())
+}
+
+pub fn call_and_confirm_launch(server: &mut McpProcess, tool: &str, arguments: Value) -> Value {
+    let previewed = server.call_tool(tool, arguments);
+    match launch_code(&previewed) {
+        Some(code) => server.call_tool("confirm_launch", json!({"confirmation": code})),
+        None => previewed,
+    }
+}
+
 pub struct FakeUmbriel {
     pub path: PathBuf,
     requests: Arc<Mutex<Vec<Value>>>,

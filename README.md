@@ -267,7 +267,8 @@ edits their config files itself:
 
 If opencode's or Cursor's CLI is not installed, or Cursor's has no `mcp add`, the config to
 paste is printed instead. A profile is added to the registration only if you pass
-`--profile`, so the default stays `full`.
+`--profile`, so the default stays `full`; `--allow-when-locked` is likewise registered only
+when you pass it.
 
 The pi registration uses direct exposure, so the model sees the tools in its tool list and
 answers "what's on workspace 4?" with one `list_windows` call instead of searching for tools or
@@ -312,6 +313,24 @@ shows the exact command, the same way config changes do: a dialog where the clie
 one, otherwise a one-time code the model passes to `confirm_launch` after you agree. The
 question offers to stop asking about programs for the rest of the session; that permission is
 separate from the one for config changes, and a new session asks again.
+
+## While the screen is locked
+
+The lock is a hard stop that no profile bypasses. When logind reports the session locked,
+every tool that acts is refused and nothing reaches the compositor: input, pointer, window
+and workspace control, program launches, config changes, `clipboard_read` and
+`clipboard_write`, and captures or OCR of any area, because a window capture can still show
+the contents of a window that the lock screen is hiding. Only the read-only tools still
+answer (`list_windows`, `list_workspaces`, `list_outputs`, `list_layers`,
+`get_active_window`, `input_state`, `umbriel_info`, `list_actions`, `config_options`,
+`read_config`) plus `stop_recording`, so an agent can tell it is blocked instead of guessing.
+
+Umbriel keeps the keyboard on the lock screen while it is locked, so input cannot be routed
+into a window anyway: a lock costs a remote session its ability to type or click, not just
+its permission. If you do want the server to keep acting on a locked session — knowing that
+`type_text` without `window_id` then lands in the lock screen's password field — start it
+with `--allow-when-locked`, and register it that way with
+`umbriel-mcp install pi --allow-when-locked`.
 
 ## Tools
 

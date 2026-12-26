@@ -3,7 +3,10 @@ mod support;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use support::{FakeUmbriel, Focus, McpProcess, Protocol, error_message, text_content};
+use support::{
+    FakeUmbriel, Focus, McpProcess, Protocol, call_and_confirm_launch, error_message, launch_code,
+    text_content,
+};
 
 fn canned_replies() -> HashMap<String, Value> {
     HashMap::from([
@@ -2126,7 +2129,7 @@ fn focus_lost_to_the_pointer_suggests_warping_the_cursor_when_focus_follows_the_
     std::fs::create_dir_all(config_home.join("umbriel")).expect("create config folder");
     std::fs::write(
         config_home.join("umbriel/config.toml"),
-        "[input.focus]\nfollows_mouse = true\n",
+        "[input.focus]\nfollows_mouse = \"sloppy\"\n",
     )
     .expect("write config");
     let mut server = McpProcess::start_with_environment(
@@ -2814,13 +2817,13 @@ fn desktop_where_no_window_holds_the_keyboard() -> HashMap<String, Value> {
     replies
 }
 
-fn start_with_logind(fake: &FakeUmbriel, busctl_body: &str) -> McpProcess {
+fn start_with_logind(fake: &FakeUmbriel, busctl_body: &str, args: &[&str]) -> McpProcess {
     let logind = support::logind_reporting(busctl_body);
     let runtime = support::scratch_directory("no-display");
     let path = format!("{}:/usr/bin", logind.display());
     McpProcess::start_with_environment(
         &fake.path,
-        &[],
+        args,
         &[
             ("PATH", path.as_ref()),
             ("XDG_RUNTIME_DIR", runtime.as_os_str()),
@@ -2836,7 +2839,7 @@ fn input_state_of(server: &mut McpProcess) -> Value {
 #[test]
 fn typing_is_refused_when_umbriel_remembers_a_window_that_does_not_hold_the_keyboard() {
     let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
-    let mut server = start_with_logind(&fake, "exit 1");
+    let mut server = start_with_logind(&fake, "exit 1", &[]);
 
     let typed = server.call_tool(
         "type_text",
@@ -2851,7 +2854,7 @@ fn typing_is_refused_when_umbriel_remembers_a_window_that_does_not_hold_the_keyb
 #[test]
 fn a_locked_session_is_named_and_focus_window_does_not_try_to_focus() {
     let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
-    let mut server = start_with_logind(&fake, "echo 'b true'");
+    let mut server = start_with_logind(&fake, "echo 'b true'", &[]);
 
     let focused = server.call_tool("focus_window", json!({"window_id": "chat"}));
     let state = input_state_of(&mut server);
@@ -2862,6 +2865,107 @@ fn a_locked_session_is_named_and_focus_window_does_not_try_to_focus() {
     assert_eq!(compositor_actions(&fake), Vec::<String>::new());
     assert_eq!(state["session_locked"], true);
     assert_eq!(state["keyboard_focus"]["kind"], "lock_screen");
+}
+
+#[test]
+fn everything_that_acts_is_refused_while_the_session_is_locked() {
+    let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
+    let mut server = start_with_logind(&fake, "echo 'b true'", &[]);
+
+    let acting_calls = [
+        ("switch_workspace", json!({"workspace":"2"})),
+        ("close_window", json!({"window_id":"chat"})),
+        ("kill_window", json!({"window_id":"chat"})),
+        ("move_window_to_workspace", json!({"workspace":"2"})),
+        ("toggle_floating", json!({"window_id":"chat"})),
+        ("toggle_fullscreen", json!({})),
+        ("resize_window", json!({"edge":"left","delta":0.1})),
+        ("set_workspace_layout", json!({"mode":"dwindle"})),
+        ("toggle_overview", json!({})),
+        ("mouse_move", json!({"x":10,"y":10})),
+        ("mouse_click", json!({})),
+        ("mouse_scroll", json!({})),
+        (
+            "mouse_drag",
+            json!({"from_x":1,"from_y":1,"to_x":2,"to_y":2}),
+        ),
+        ("type_text", json!({"text":"hello"})),
+        ("key_press", json!({"keys":"Return"})),
+        ("click_text", json!({"target":"Cancel"})),
+        ("clipboard_read", json!({})),
+        ("clipboard_write", json!({"text":"hello"})),
+        ("screenshot", json!({})),
+        ("screenshot_with_ocr", json!({})),
+        ("find_text_on_screen", json!({"target":"Cancel"})),
+        ("wait_for_text", json!({"target":"Cancel"})),
+        ("start_recording", json!({})),
+        ("launch_app", json!({"command":"kitty"})),
+        ("run_action", json!({"action":"window-close"})),
+        ("apply_config_change", json!({"confirmation":"abc"})),
+    ];
+    for (tool, arguments) in acting_calls {
+        let response = server.call_tool(tool, arguments);
+        let message = error_message(&response);
+        assert!(message.contains("session is locked"), "{tool}: {message}");
+        assert!(message.contains(tool), "{tool} should be named: {message}");
+    }
+    assert_eq!(
+        compositor_actions(&fake),
+        Vec::<String>::new(),
+        "nothing may reach the compositor while the session is locked"
+    );
+}
+
+#[test]
+fn the_listings_still_answer_while_the_session_is_locked() {
+    let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
+    let mut server = start_with_logind(&fake, "echo 'b true'", &[]);
+
+    for tool in [
+        "list_windows",
+        "list_workspaces",
+        "list_outputs",
+        "get_active_window",
+        "list_layers",
+        "input_state",
+    ] {
+        let response = server.call_tool(tool, json!({}));
+        assert!(
+            response.get("result").is_some(),
+            "{tool} should still answer while locked: {response}"
+        );
+    }
+    let stopped = server.call_tool("stop_recording", json!({}));
+    let message = error_message(&stopped);
+    assert!(!message.contains("session is locked"), "{message}");
+}
+
+#[test]
+fn allow_when_locked_lets_actions_reach_the_compositor() {
+    let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
+    let mut server = start_with_logind(&fake, "echo 'b true'", &["--allow-when-locked"]);
+
+    server.call_text("close_window", json!({"window_id":"chat"}));
+
+    assert_eq!(compositor_actions(&fake), vec!["window-close:chat"]);
+}
+
+#[test]
+fn typing_without_a_window_is_refused_when_no_surface_holds_the_keyboard() {
+    let fake = FakeUmbriel::start(desktop_where_no_window_holds_the_keyboard());
+    let mut server = start_with_logind(&fake, "exit 1", &[]);
+
+    let typed = server.call_tool("type_text", json!({"text":"hello"}));
+    let pressed = server.call_tool("key_press", json!({"keys":"Return"}));
+
+    for response in [typed, pressed] {
+        let message = error_message(&response);
+        assert!(
+            message.contains("usually means the screen is locked"),
+            "{message}"
+        );
+        assert!(message.contains("pass window_id"), "{message}");
+    }
 }
 
 #[test]
@@ -2883,7 +2987,7 @@ fn input_state_names_the_layer_holding_the_keyboard_and_what_umbriel_cannot_tell
         json!({"event": "overview", "data": {"open": true}}),
     );
     let fake = FakeUmbriel::start(replies);
-    let mut server = start_with_logind(&fake, "echo 'b false'");
+    let mut server = start_with_logind(&fake, "echo 'b false'", &[]);
 
     let state = input_state_of(&mut server);
     let focused = server.call_tool("focus_window", json!({"window_id": "zen-1"}));
@@ -2934,7 +3038,7 @@ fn desktop_with_a_window_running_off_a_dwindle_workspace() -> HashMap<String, Va
 #[test]
 fn a_point_past_the_monitor_edge_of_a_dwindle_tile_is_refused_without_suggesting_focus() {
     let fake = FakeUmbriel::start(desktop_with_a_window_running_off_a_dwindle_workspace());
-    let mut server = start_with_logind(&fake, "exit 1");
+    let mut server = start_with_logind(&fake, "exit 1", &[]);
 
     let clicked = server.call_tool(
         "mouse_click",
@@ -2951,7 +3055,7 @@ fn a_point_past_the_monitor_edge_of_a_dwindle_tile_is_refused_without_suggesting
 #[test]
 fn a_point_where_two_tiles_overlap_is_refused_because_it_may_land_on_the_other_window() {
     let fake = FakeUmbriel::start(desktop_with_a_window_running_off_a_dwindle_workspace());
-    let mut server = start_with_logind(&fake, "exit 1");
+    let mut server = start_with_logind(&fake, "exit 1", &[]);
 
     let moved = server.call_tool(
         "mouse_move",
@@ -3614,20 +3718,6 @@ fn scrolling_and_dragging_inside_a_window_use_coordinates_relative_to_it() {
     assert!(error_message(&scrolled).contains("(17, 55)"), "{scrolled}");
     assert!(error_message(&dragged).contains("(17, 55)"), "{dragged}");
     assert!(error_message(&hidden).contains("not on screen"), "{hidden}");
-}
-
-fn launch_code(response: &Value) -> Option<String> {
-    let text = response["result"]["content"][0]["text"].as_str()?;
-    let after = text.split("confirmation \"").nth(1)?;
-    Some(after.split('"').next()?.to_owned())
-}
-
-fn call_and_confirm_launch(server: &mut McpProcess, tool: &str, arguments: Value) -> Value {
-    let previewed = server.call_tool(tool, arguments);
-    match launch_code(&previewed) {
-        Some(code) => server.call_tool("confirm_launch", json!({"confirmation": code})),
-        None => previewed,
-    }
 }
 
 fn start_launcher(approval_reply: Option<Value>) -> (FakeUmbriel, McpProcess) {
