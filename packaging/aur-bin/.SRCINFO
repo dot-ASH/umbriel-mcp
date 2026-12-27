@@ -1,0 +1,23 @@
+pkgbase = umbriel-mcp-bin
+	pkgdesc = MCP server for the Umbriel Wayland compositor (prebuilt static binary)
+	pkgver = 0.5.1
+	pkgrel = 1
+	url = https://github.com/dot-ASH/umbriel-mcp
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	optdepends = umbriel-git: the compositor this server controls
+	optdepends = grim: screen capture
+	optdepends = tesseract: OCR tools
+	optdepends = tesseract-data-eng: English OCR language data
+	optdepends = wf-recorder: screen recording
+	provides = umbriel-mcp
+	conflicts = umbriel-mcp
+	options = !debug
+	options = !strip
+	source_x86_64 = umbriel-mcp-0.5.1-x86_64.tar.gz::https://github.com/dot-ASH/umbriel-mcp/releases/download/v0.5.1/umbriel-mcp-v0.5.1-x86_64-linux.tar.gz
+	sha256sums_x86_64 = 45a4c25ab174b34f0dd3b6ce4e7d467af9bbce3738df4175374dfb3237ed2eea
+	source_aarch64 = umbriel-mcp-0.5.1-aarch64.tar.gz::https://github.com/dot-ASH/umbriel-mcp/releases/download/v0.5.1/umbriel-mcp-v0.5.1-aarch64-linux.tar.gz
+	sha256sums_aarch64 = 3a185544b530a923b65c687bf6b445bd25dff209ac113cbef92303b2a78e16be
+
+pkgname = umbriel-mcp-bin
