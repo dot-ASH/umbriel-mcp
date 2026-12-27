@@ -16,6 +16,10 @@ _Avoid_: monitor (in names), screen, display
 An action umbriel-mcp sends to Umbriel and then confirms in the Desktop, answering with what changed or, when nothing did, with the state that held instead.
 _Avoid_: verified action, acted
 
+**Input**:
+A pointer or keyboard event umbriel-mcp sends as if the user made it, together with the answer saying where it went.
+_Avoid_: input action, gesture
+
 **Config change**:
 A request to alter the user's Umbriel config, which is checked against Umbriel's schema, prepared, and only written after the user approves it.
 _Avoid_: edit, modification

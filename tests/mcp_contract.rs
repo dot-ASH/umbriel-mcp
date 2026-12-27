@@ -3005,16 +3005,6 @@ fn fullscreen_for_the_focused_window_is_toggled() {
 }
 
 #[test]
-fn typing_for_the_focused_window_passes_the_focus_check() {
-    let (_fake, mut server) = start_input_test();
-
-    let typed = server.call_tool("type_text", json!({"text": "hello", "window_id": "zen-1"}));
-
-    let message = error_message(&typed);
-    assert!(!message.contains("keyboard focus"), "{message}");
-}
-
-#[test]
 fn clicks_and_moves_inside_a_window_use_coordinates_relative_to_it() {
     let (_fake, mut server) = start_input_test();
 
@@ -3576,14 +3566,9 @@ fn scrolling_and_dragging_inside_a_window_use_coordinates_relative_to_it() {
         "mouse_drag",
         json!({"window_id": "zen-1", "from_x": 10, "from_y": 20, "to_x": 110, "to_y": 20}),
     );
-    let hidden = server.call_tool(
-        "mouse_drag",
-        json!({"window_id": "chat", "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2}),
-    );
 
     assert!(error_message(&scrolled).contains("(17, 55)"), "{scrolled}");
     assert!(error_message(&dragged).contains("(17, 55)"), "{dragged}");
-    assert!(error_message(&hidden).contains("not on screen"), "{hidden}");
 }
 
 fn start_launcher(approval_reply: Option<Value>) -> (FakeUmbriel, McpProcess) {

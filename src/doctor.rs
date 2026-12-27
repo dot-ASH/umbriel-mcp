@@ -1,4 +1,4 @@
-use crate::{input, ipc};
+use crate::{ipc, wayland_pointer};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -428,7 +428,7 @@ fn compositor_socket_fact() -> Result<String, String> {
 }
 
 fn protocol_fact() -> Result<ProtocolGlobals, String> {
-    input::input_protocol_support()
+    wayland_pointer::input_protocol_support()
         .map(|(virtual_pointer, virtual_keyboard)| ProtocolGlobals {
             virtual_pointer,
             virtual_keyboard,

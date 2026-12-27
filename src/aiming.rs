@@ -1,11 +1,40 @@
 use crate::desktop::Desktop;
 use crate::handles::{CaptureHandles, Covered};
-use crate::input::PointerMotion;
 use crate::placement::{Rect, Under, WindowPlacement};
 use crate::screen::Area;
+use crate::wayland_pointer::PointerMotion;
+use anyhow::{Context, Result as Fallible, anyhow};
 
 fn as_reason(error: anyhow::Error) -> String {
     format!("{error:#}")
+}
+
+fn absolute_motion(desktop: &Desktop, x: i32, y: i32) -> Fallible<PointerMotion> {
+    let extent = desktop.extent()?;
+    let width = u32::try_from(extent.width)
+        .context("Umbriel desktop layout width is outside the supported range")?;
+    let height = u32::try_from(extent.height)
+        .context("Umbriel desktop layout height is outside the supported range")?;
+    if width == 0 || height == 0 {
+        return Err(anyhow!("Umbriel reports an empty desktop layout"));
+    }
+    let relative_x = i64::from(x) - extent.x;
+    let relative_y = i64::from(y) - extent.y;
+    if relative_x < 0
+        || relative_y < 0
+        || relative_x >= i64::from(width)
+        || relative_y >= i64::from(height)
+    {
+        return Err(anyhow!(
+            "pointer position ({x},{y}) is outside Umbriel's desktop layout"
+        ));
+    }
+    Ok(PointerMotion {
+        x: relative_x as u32,
+        y: relative_y as u32,
+        width,
+        height,
+    })
 }
 
 fn surface_under_point(desktop: &Desktop, (x, y): (i32, i32)) -> Result<Under, String> {
@@ -53,7 +82,7 @@ impl Aim {
         Aim {
             point,
             under: surface_under_point(desktop, point),
-            motion: crate::input::absolute_motion(desktop, point.0, point.1).map_err(as_reason),
+            motion: absolute_motion(desktop, point.0, point.1).map_err(as_reason),
         }
     }
 
@@ -788,5 +817,85 @@ mod tests {
             "{}",
             aimed.described()
         );
+    }
+
+    fn desktop_of(outputs: serde_json::Value) -> crate::desktop::Desktop {
+        crate::desktop::Desktop::from_listings(&[("outputs", outputs)])
+    }
+
+    #[test]
+    fn the_pointer_follows_outputs_added_or_rescaled_after_it_connected() {
+        let one_output = desktop_of(json!([
+            {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}}
+        ]));
+        let two_outputs = desktop_of(json!([
+            {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}},
+            {"name": "DP-1", "position": {"x": 1920, "y": 0},
+             "logical_size": {"width": 1280, "height": 720}}
+        ]));
+
+        let rescaled_to_two = desktop_of(json!([
+            {"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 960, "height": 540}, "scale": 2.0}
+        ]));
+
+        assert_eq!(
+            super::absolute_motion(&one_output, 1500, 100)
+                .unwrap()
+                .width,
+            1920
+        );
+        assert!(super::absolute_motion(&rescaled_to_two, 1500, 100).is_err());
+        assert_eq!(
+            super::absolute_motion(&rescaled_to_two, 900, 100)
+                .unwrap()
+                .width,
+            960
+        );
+        assert!(super::absolute_motion(&one_output, 2500, 100).is_err());
+        assert_eq!(
+            super::absolute_motion(&two_outputs, 2500, 100).unwrap(),
+            crate::wayland_pointer::PointerMotion {
+                x: 2500,
+                y: 100,
+                width: 3200,
+                height: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn the_pointer_extent_spans_enabled_outputs_and_accounts_for_negative_origins() {
+        let desktop = desktop_of(json!([
+            {"name": "left", "enabled": true, "position": {"x": -1280, "y": -200},
+             "logical_size": {"width": 1280, "height": 1024}},
+            {"name": "main", "enabled": true, "position": {"x": 0, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}},
+            {"name": "off", "enabled": false, "position": {"x": 1920, "y": 0},
+             "logical_size": {"width": 1920, "height": 1080}}
+        ]));
+
+        let corner = super::absolute_motion(&desktop, -1280, -200).unwrap();
+        assert_eq!(
+            (corner.x, corner.y, corner.width, corner.height),
+            (0, 0, 3200, 1280)
+        );
+        assert_eq!(
+            super::absolute_motion(&desktop, 0, 0).unwrap(),
+            crate::wayland_pointer::PointerMotion {
+                x: 1280,
+                y: 200,
+                width: 3200,
+                height: 1280
+            }
+        );
+        for (x, y) in [(-1281, 0), (1920, 0), (0, 1080)] {
+            assert!(
+                super::absolute_motion(&desktop, x, y).is_err(),
+                "({x}, {y})"
+            );
+        }
     }
 }

@@ -170,7 +170,7 @@ impl RememberedCapture {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CaptureHandles {
     taken: u64,
     kept: VecDeque<(String, CapturedArea)>,

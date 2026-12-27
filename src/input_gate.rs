@@ -33,34 +33,28 @@ impl Reading {
         &self,
         window_id: &str,
         nothing_done: &str,
-    ) -> Result<(), ErrorData> {
+    ) -> Result<(), String> {
         let holder = self.keyboard_holder();
         if holder.window_id() == Some(window_id) {
             return Ok(());
         }
-        Err(ErrorData::invalid_params(
-            format!(
-                "window {window_id} does not have keyboard focus ({}), so {nothing_done}. {}",
-                holder.who_holds_it(),
-                self.focus_advice(&holder)
-            ),
-            None,
+        Err(format!(
+            "window {window_id} does not have keyboard focus ({}), so {nothing_done}. {}",
+            holder.who_holds_it(),
+            self.focus_advice(&holder)
         ))
     }
 
-    pub fn require_keyboard_holder(&self, nothing_done: &str) -> Result<(), ErrorData> {
+    fn require_keyboard_holder(&self, nothing_done: &str) -> Result<(), String> {
         let holder = self.keyboard_holder();
         if !matches!(holder, KeyboardHolder::Nobody) {
             return Ok(());
         }
-        Err(ErrorData::invalid_params(
-            format!(
-                "no window or layer surface holds the keyboard, so {nothing_done}. {} \
-                 To act on one window, pass window_id when a window has focus, or call \
-                 focus_window first; input_state says what holds the keyboard now.",
-                self.focus_advice(&holder)
-            ),
-            None,
+        Err(format!(
+            "no window or layer surface holds the keyboard, so {nothing_done}. {} \
+             To act on one window, pass window_id when a window has focus, or call \
+             focus_window first; input_state says what holds the keyboard now.",
+            self.focus_advice(&holder)
         ))
     }
 
@@ -112,7 +106,7 @@ impl InputEntry<'_> {
         &self.reading.desktop
     }
 
-    pub fn require_keyboard_target(&self, window_id: Option<&str>) -> Result<(), ErrorData> {
+    pub fn require_keyboard_target(&self, window_id: Option<&str>) -> Result<(), String> {
         match window_id {
             Some(window_id) => self
                 .reading
@@ -152,39 +146,64 @@ impl Noted for CallToolResult {
     }
 }
 
+impl Noted for ErrorData {
+    fn noted(self, block: &InputBlock) -> ErrorData {
+        ErrorData {
+            message: self.message.into_owned().noted(block).into(),
+            ..self
+        }
+    }
+}
+
 pub enum Captured<T> {
     Taken(T),
     NothingTaken(T),
 }
 
-fn reading_after_entry_lock_check() -> Reading {
-    Reading::new(SessionLock::Unlocked, Desktop::fresh())
+pub trait TakeReadings {
+    fn on_arrival(&self) -> Reading;
+    fn now(&self) -> Reading;
 }
 
-pub struct Gate<TakeReading: Fn() -> Reading> {
-    take_reading: TakeReading,
-    fresh_reading: Option<fn() -> Reading>,
-}
+impl<Readings: TakeReadings> TakeReadings for &Readings {
+    fn on_arrival(&self) -> Reading {
+        (**self).on_arrival()
+    }
 
-impl Gate<fn() -> Reading> {
-    pub fn live() -> Gate<fn() -> Reading> {
-        Gate {
-            take_reading: reading_after_entry_lock_check,
-            fresh_reading: Some(Reading::now),
-        }
+    fn now(&self) -> Reading {
+        (**self).now()
     }
 }
 
-fn noted_outcome(
-    outcome: Result<String, ErrorData>,
+pub struct LiveReadings;
+
+impl TakeReadings for LiveReadings {
+    fn on_arrival(&self) -> Reading {
+        Reading::new(SessionLock::Unlocked, Desktop::fresh())
+    }
+
+    fn now(&self) -> Reading {
+        Reading::now()
+    }
+}
+
+pub struct Gate<Readings: TakeReadings> {
+    readings: Readings,
+}
+
+impl Gate<LiveReadings> {
+    pub fn live() -> Gate<LiveReadings> {
+        Gate::taking(LiveReadings)
+    }
+}
+
+fn noted_outcome<T: Noted, Refusal: Noted>(
+    outcome: Result<T, Refusal>,
     block: &InputBlock,
-) -> Result<String, ErrorData> {
+) -> Result<T, Refusal> {
     outcome
-        .map(|text| text.noted(block))
-        .map_err(|error| ErrorData {
-            message: error.message.into_owned().noted(block).into(),
-            ..error
-        })
+        .map(|answer| answer.noted(block))
+        .map_err(|refusal| refusal.noted(block))
 }
 
 fn noted_capture<T: Noted>(captured: Captured<T>, block: &InputBlock) -> T {
@@ -194,20 +213,24 @@ fn noted_capture<T: Noted>(captured: Captured<T>, block: &InputBlock) -> T {
     }
 }
 
-impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
-    fn reading_after_acting(&self) -> Reading {
-        match self.fresh_reading {
-            Some(read) => read(),
-            None => (self.take_reading)(),
-        }
+impl<Readings: TakeReadings> Gate<Readings> {
+    pub fn taking(readings: Readings) -> Gate<Readings> {
+        Gate { readings }
+    }
+
+    pub fn noting_refusals<T, Refusal: Noted>(
+        &self,
+        attempt: impl FnOnce() -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        attempt().map_err(|refusal| refusal.noted(&self.readings.on_arrival().block))
     }
 
     pub fn input(
         &self,
         nothing_done: &str,
-        act: impl FnOnce(&InputEntry) -> Result<String, ErrorData>,
-    ) -> Result<String, ErrorData> {
-        let reading = (self.take_reading)();
+        act: impl FnOnce(&InputEntry) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let reading = self.readings.on_arrival();
         let outcome = act(&InputEntry {
             reading: &reading,
             nothing_done,
@@ -215,25 +238,48 @@ impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
         noted_outcome(outcome, &reading.block)
     }
 
+    fn act_and_report_focus(
+        &self,
+        reading: &Reading,
+        nothing_done: &str,
+        act: impl FnOnce(&InputEntry) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let outcome = act(&InputEntry {
+            reading,
+            nothing_done,
+        })
+        .map(|done| format!("{done}. {}", self.readings.now().focus_report()));
+        noted_outcome(outcome, &reading.block)
+    }
+
     pub fn input_reporting_focus(
         &self,
         nothing_done: &str,
-        act: impl FnOnce(&InputEntry) -> Result<String, ErrorData>,
-    ) -> Result<String, ErrorData> {
-        let reading = (self.take_reading)();
-        let outcome = act(&InputEntry {
-            reading: &reading,
-            nothing_done,
-        })
-        .map(|done| format!("{done}. {}", self.reading_after_acting().focus_report()));
-        noted_outcome(outcome, &reading.block)
+        act: impl FnOnce(&InputEntry) -> Result<String, String>,
+    ) -> Result<String, String> {
+        self.act_and_report_focus(&self.readings.on_arrival(), nothing_done, act)
+    }
+
+    pub fn input_on_text_already_found(
+        &self,
+        nothing_done: &str,
+        act: impl FnOnce(&InputEntry) -> Result<String, String>,
+    ) -> Result<String, String> {
+        let reading = self.readings.now();
+        if reading.block.locked {
+            return Err(format!(
+                "the session locked while the screen was being read, so {nothing_done}; ask the \
+                 user to unlock it, then try again"
+            ));
+        }
+        self.act_and_report_focus(&reading, nothing_done, act)
     }
 
     pub fn capture_now<T: Noted>(
         &self,
         capture: impl FnOnce() -> Result<Captured<T>, ErrorData>,
     ) -> Result<T, ErrorData> {
-        let block = (self.take_reading)().block;
+        let block = self.readings.on_arrival().block;
         Ok(noted_capture(capture()?, &block))
     }
 
@@ -241,7 +287,7 @@ impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
         &self,
         capture: impl Future<Output = Result<Captured<T>, ErrorData>>,
     ) -> Result<T, ErrorData> {
-        let block = (self.take_reading)().block;
+        let block = self.readings.on_arrival().block;
         Ok(noted_capture(capture.await?, &block))
     }
 
@@ -251,7 +297,7 @@ impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
         report: impl FnOnce(Outcome, &Reading) -> Result<T, ErrorData>,
     ) -> Result<T, ErrorData> {
         let outcome = waiting.await?;
-        let reading_after_wait = self.reading_after_acting();
+        let reading_after_wait = self.readings.now();
         if reading_after_wait.block.locked {
             return Err(ErrorData::invalid_request(
                 "the session locked during the wait, so the screen shows the lock screen and \
@@ -265,7 +311,7 @@ impl<TakeReading: Fn() -> Reading> Gate<TakeReading> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Captured, Gate, Reading};
+    use super::{Captured, Gate, Reading, TakeReadings};
     use crate::desktop::Desktop;
     use crate::screen::Area;
     use crate::seat::SessionLock;
@@ -311,23 +357,31 @@ mod tests {
         Reading::new(SessionLock::Unlocked, desktop(json!([]), true, "editor"))
     }
 
-    fn gate_reading(reading: fn() -> Reading) -> Gate<impl Fn() -> Reading> {
-        Gate {
-            take_reading: reading,
-            fresh_reading: None,
+    struct Scripted {
+        taken: Cell<usize>,
+        readings: Vec<fn() -> Reading>,
+    }
+
+    impl TakeReadings for Scripted {
+        fn on_arrival(&self) -> Reading {
+            let turn = self.taken.replace(self.taken.get() + 1);
+            self.readings[turn.min(self.readings.len() - 1)]()
+        }
+
+        fn now(&self) -> Reading {
+            self.on_arrival()
         }
     }
 
-    fn gate_reading_in_turn(readings: Vec<fn() -> Reading>) -> Gate<impl Fn() -> Reading> {
-        let taken = Cell::new(0);
-        Gate {
-            take_reading: move || {
-                let turn = taken.get();
-                taken.set(turn + 1);
-                readings[turn]()
-            },
-            fresh_reading: None,
-        }
+    fn gate_reading(reading: fn() -> Reading) -> Gate<Scripted> {
+        gate_reading_in_turn(vec![reading])
+    }
+
+    fn gate_reading_in_turn(readings: Vec<fn() -> Reading>) -> Gate<Scripted> {
+        Gate::taking(Scripted {
+            taken: Cell::new(0),
+            readings,
+        })
     }
 
     const OVERVIEW_NOTE: &str = "In the way: the workspace overview is open, so the screen shows \
@@ -338,13 +392,11 @@ mod tests {
         let gate = gate_reading(with_the_overview_open);
 
         let done = gate.input("nothing was moved", |_| Ok("moved".to_owned()));
-        let refused = gate.input("nothing was moved", |_| {
-            Err(rmcp::ErrorData::invalid_params("no such window", None))
-        });
+        let refused = gate.input("nothing was moved", |_| Err("no such window".to_owned()));
 
         assert_eq!(done, Ok(format!("moved {OVERVIEW_NOTE}")));
         assert_eq!(
-            refused.unwrap_err().message,
+            refused.unwrap_err(),
             format!("no such window {OVERVIEW_NOTE}")
         );
     }
@@ -388,7 +440,7 @@ mod tests {
 
         assert_eq!(typing_into(Some("editor")), Ok("typed".to_owned()));
         assert_eq!(typing_into(None), Ok("typed".to_owned()));
-        let refusal = typing_into(Some("chat")).unwrap_err().message;
+        let refusal = typing_into(Some("chat")).unwrap_err();
         assert!(
             refusal.starts_with(
                 "window chat does not have keyboard focus (window editor (zed: \"main.rs\") has \
@@ -410,8 +462,7 @@ mod tests {
                 entry.require_keyboard_target(None)?;
                 Ok("typed".to_owned())
             })
-            .unwrap_err()
-            .message;
+            .unwrap_err();
 
         assert!(refusal.contains("nothing was typed"), "{refusal}");
         assert!(

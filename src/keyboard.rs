@@ -1,4 +1,4 @@
-use crate::input::{InputGlobals, discover_input_globals};
+use crate::wayland_pointer::{InputGlobals, discover_input_globals};
 use anyhow::{Context, Result, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -107,7 +107,7 @@ impl KeyId {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chord {
     pub modifiers: Vec<Modifier>,
     pub key: KeyId,
@@ -499,29 +499,62 @@ fn keymap_descriptor(keymap_text: &str) -> Result<(OwnedFd, u32)> {
     Ok((file.into(), size))
 }
 
-pub fn type_text(text: &str, delay_ms: u32) -> Result<()> {
-    let keys_per_chunk = split_into_keymap_sized_chunks(text)
-        .into_iter()
-        .map(keys_for_text)
-        .collect::<Result<Vec<_>>>()?;
-    let mut keyboard = VirtualKeyboard::connect()?;
-    for keys in keys_per_chunk {
-        keyboard.install(Keymap::build(&keys)?)?;
-        for key in &keys {
+pub struct Typing {
+    keys_per_chunk: Vec<Vec<KeyId>>,
+    delay: Duration,
+}
+
+impl Typing {
+    pub fn of(text: &str, delay_ms: u32) -> Result<Typing> {
+        let keys_per_chunk = split_into_keymap_sized_chunks(text)
+            .into_iter()
+            .map(keys_for_text)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Typing {
+            keys_per_chunk,
+            delay: Duration::from_millis(u64::from(delay_ms)),
+        })
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.keys_per_chunk.iter().map(Vec::len).sum()
+    }
+}
+
+fn type_every_key(
+    keyboard: &mut VirtualKeyboard,
+    typing: &Typing,
+    keys_sent: &mut usize,
+) -> Result<()> {
+    for keys in &typing.keys_per_chunk {
+        keyboard.install(Keymap::build(keys)?)?;
+        for key in keys {
             keyboard.tap(key)?;
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+            *keys_sent += 1;
+            if !typing.delay.is_zero() {
+                std::thread::sleep(typing.delay);
             }
         }
+    }
+    Ok(())
+}
+
+pub fn type_keys(typing: &Typing) -> Result<()> {
+    let mut keyboard = VirtualKeyboard::connect()?;
+    let mut keys_sent = 0;
+    if let Err(error) = type_every_key(&mut keyboard, typing, &mut keys_sent) {
+        return Err(anyhow!(
+            "{error:#}; {keys_sent} of {} keys were already sent",
+            typing.key_count()
+        ));
     }
     keyboard.synchronize("could not confirm the typed text reached Umbriel")
 }
 
-pub fn press_keys(chord: &str) -> Result<()> {
-    let chord = parse_chord(chord)?;
+pub fn press_chord(chord: &Chord) -> Result<()> {
     let mut keyboard = VirtualKeyboard::connect()?;
     keyboard.install(Keymap::build(std::slice::from_ref(&chord.key))?)?;
-    keyboard.press_chord(&chord)?;
+    keyboard.press_chord(chord)?;
     keyboard.synchronize("could not confirm the key press reached Umbriel")
 }
 

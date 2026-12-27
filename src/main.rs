@@ -4,6 +4,7 @@ mod approval;
 mod capture_target;
 mod capturing;
 mod checked_actions;
+mod clipboard;
 mod compositor;
 mod config_change;
 mod config_edit;
@@ -29,6 +30,7 @@ mod text_search;
 mod uninstall;
 mod update;
 mod wayland_display;
+mod wayland_pointer;
 mod window_capture;
 mod workspaces;
 
@@ -80,17 +82,6 @@ fn wait_for_keyboard_focus(window_id: &str, pointer_was_warped: bool) -> anyhow:
         }
         std::thread::sleep(FOCUS_POLL);
     }
-}
-
-const DEFAULT_SCROLL_NOTCHES: i32 = 3;
-
-fn wheel_turn_text(turn: input::WheelTurn) -> String {
-    let unit = if turn.notches == 1 {
-        "notch"
-    } else {
-        "notches"
-    };
-    format!("scrolled {} {} {unit}", turn.direction.name(), turn.notches)
 }
 
 fn crashed_tool_error(tool: &str, crash: tokio::task::JoinError) -> ErrorData {
@@ -254,23 +245,12 @@ struct PointerPlace {
 }
 
 impl PointerPlace {
-    fn space(&self) -> Result<aiming::PointSpace<'_>, ErrorData> {
-        aiming::PointSpace::chosen(self.window_id.as_deref(), self.capture.as_deref())
-            .map_err(|reason| ErrorData::invalid_params(reason, None))
+    fn as_input_place(&self) -> input::Place<'_> {
+        input::Place {
+            window_id: self.window_id.as_deref(),
+            capture: self.capture.as_deref(),
+        }
     }
-}
-
-fn refused_aim(reason: String) -> ErrorData {
-    ErrorData::invalid_params(reason, None)
-}
-
-fn move_pointer_onto(aimed: &aiming::Aim) -> Result<(), ErrorData> {
-    let (x, y) = aimed.point;
-    let moving = format!("could not move the pointer to screen ({x}, {y})");
-    let motion = aimed
-        .motion()
-        .map_err(|reason| ErrorData::internal_error(format!("{moving}: {reason}"), None))?;
-    input::move_pointer(motion).map_err(|error| failed(error.context(moving)))
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -654,33 +634,9 @@ impl UmbrielServer {
         }
     }
 
-    fn aimed(
-        &self,
-        place: &PointerPlace,
-        x: i32,
-        y: i32,
-        desktop: &Desktop,
-    ) -> Result<aiming::Aim, ErrorData> {
-        let handles = self.camera.handles();
-        aiming::aim(place.space()?, x, y, desktop, &handles).map_err(refused_aim)
-    }
-
-    fn aimed_if_given(
-        &self,
-        place: &PointerPlace,
-        x: Option<i32>,
-        y: Option<i32>,
-        desktop: &Desktop,
-    ) -> Result<Option<aiming::Aim>, ErrorData> {
-        let handles = self.camera.handles();
-        aiming::aim_if_given(
-            place.window_id.as_deref(),
-            place.capture.as_deref(),
-            (x, y),
-            desktop,
-            &handles,
-        )
-        .map_err(refused_aim)
+    fn perform_input(&self, input: input::Input) -> Result<String, ErrorData> {
+        let captures = self.camera.handles().clone();
+        tool_answer(input::perform(&input::LiveSeat, &captures, input))
     }
 
     async fn choose_target(
@@ -1059,7 +1015,9 @@ impl UmbrielServer {
         Parameters(guard): Parameters<FocusedWindowGuard>,
     ) -> Result<String, ErrorData> {
         if let Some(id) = &guard.window_id {
-            input_gate::Reading::now().require_keyboard_focus(id, "nothing was toggled")?;
+            input_gate::Reading::now()
+                .require_keyboard_focus(id, "nothing was toggled")
+                .map_err(|reason| ErrorData::invalid_params(reason, None))?;
         }
         tool_answer(checked_actions::perform(
             &checked_actions::LiveUmbriel,
@@ -1181,13 +1139,9 @@ impl UmbrielServer {
         &self,
         Parameters(position): Parameters<PointerPosition>,
     ) -> Result<String, ErrorData> {
-        input_gate::Gate::live().input("the pointer was not moved", |entry| {
-            let aimed = self.aimed(&position.place, position.x, position.y, entry.desktop())?;
-            move_pointer_onto(&aimed)?;
-            Ok(aiming::describe_pointer_action(
-                "moved the pointer",
-                Some(&aimed),
-            ))
+        self.perform_input(input::Input::Move {
+            place: position.place.as_input_place(),
+            to: (position.x, position.y),
         })
     }
 
@@ -1198,18 +1152,11 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ClickRequest>,
     ) -> Result<String, ErrorData> {
-        input_gate::Gate::live().input_reporting_focus("nothing was clicked", |entry| {
-            let button = request.button.unwrap_or_else(|| "left".to_string());
-            let target =
-                self.aimed_if_given(&request.place, request.x, request.y, entry.desktop())?;
-            if let Some(aimed) = &target {
-                move_pointer_onto(aimed)?;
-            }
-            input::click(&button, request.double.unwrap_or(false)).map_err(failed)?;
-            Ok(aiming::describe_pointer_action(
-                &format!("clicked {button}"),
-                target.as_ref(),
-            ))
+        self.perform_input(input::Input::Click {
+            button: request.button.as_deref(),
+            double: request.double.unwrap_or(false),
+            place: request.place.as_input_place(),
+            at: (request.x, request.y),
         })
     }
 
@@ -1220,28 +1167,11 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ScrollRequest>,
     ) -> Result<String, ErrorData> {
-        input_gate::Gate::live().input("nothing was scrolled", |entry| {
-            let direction: input::ScrollDirection = request
-                .direction
-                .as_deref()
-                .unwrap_or("down")
-                .parse()
-                .map_err(|error: anyhow::Error| {
-                    ErrorData::invalid_params(error.to_string(), None)
-                })?;
-            let turn =
-                input::WheelTurn::new(direction, request.amount.unwrap_or(DEFAULT_SCROLL_NOTCHES))
-                    .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-            let target =
-                self.aimed_if_given(&request.place, request.x, request.y, entry.desktop())?;
-            if let Some(aimed) = &target {
-                move_pointer_onto(aimed)?;
-            }
-            input::scroll(turn).map_err(failed)?;
-            Ok(aiming::describe_pointer_action(
-                &wheel_turn_text(turn),
-                target.as_ref(),
-            ))
+        self.perform_input(input::Input::Scroll {
+            direction: request.direction.as_deref(),
+            notches: request.amount,
+            place: request.place.as_input_place(),
+            at: (request.x, request.y),
         })
     }
 
@@ -1252,24 +1182,11 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<DragRequest>,
     ) -> Result<String, ErrorData> {
-        input_gate::Gate::live().input_reporting_focus("nothing was dragged", |entry| {
-            let button = request.button.unwrap_or_else(|| "left".to_string());
-            let desktop = entry.desktop();
-            let from = self.aimed(&request.place, request.from_x, request.from_y, desktop)?;
-            let to = self.aimed(&request.place, request.to_x, request.to_y, desktop)?;
-            let dragging = format!(
-                "could not drag from screen ({}, {}) to ({}, {})",
-                from.point.0, from.point.1, to.point.0, to.point.1
-            );
-            let failed_drag =
-                |reason: String| ErrorData::internal_error(format!("{dragging}: {reason}"), None);
-            input::ensure_known_button(&button)
-                .map_err(|error| failed_drag(format!("{error:#}")))?;
-            let start = from.motion().map_err(failed_drag)?;
-            let end = to.motion().map_err(failed_drag)?;
-            input::drag(start, end, &button)
-                .map_err(|error| failed(error.context(dragging.clone())))?;
-            Ok(aiming::describe_drag(&button, &from, &to))
+        self.perform_input(input::Input::Drag {
+            button: request.button.as_deref(),
+            place: request.place.as_input_place(),
+            from: (request.from_x, request.from_y),
+            to: (request.to_x, request.to_y),
         })
     }
 
@@ -1277,10 +1194,10 @@ impl UmbrielServer {
         description = "Type literal text into the focused surface. Pass window_id to type only if that window has keyboard focus, so text never lands in another window. Reports where it went."
     )]
     fn type_text(&self, Parameters(request): Parameters<TypeRequest>) -> Result<String, ErrorData> {
-        input_gate::Gate::live().input_reporting_focus("nothing was typed", |entry| {
-            entry.require_keyboard_target(request.window_id.as_deref())?;
-            input::type_text(&request.text, request.delay_ms.unwrap_or(0)).map_err(failed)?;
-            Ok(format!("typed {} characters", request.text.chars().count()))
+        self.perform_input(input::Input::Type {
+            text: &request.text,
+            delay_ms: request.delay_ms.unwrap_or(0),
+            window_id: request.window_id.as_deref(),
         })
     }
 
@@ -1288,10 +1205,9 @@ impl UmbrielServer {
         description = "Press a key chord such as ctrl+c, alt+Tab or Return. Pass window_id to press only if that window has keyboard focus. Reports which window has focus afterwards."
     )]
     fn key_press(&self, Parameters(request): Parameters<KeyRequest>) -> Result<String, ErrorData> {
-        input_gate::Gate::live().input_reporting_focus("nothing was pressed", |entry| {
-            entry.require_keyboard_target(request.window_id.as_deref())?;
-            input::press_keys(&request.keys).map_err(failed)?;
-            Ok(format!("pressed {}", request.keys))
+        self.perform_input(input::Input::Press {
+            chord: &request.keys,
+            window_id: request.window_id.as_deref(),
         })
     }
 
@@ -1438,8 +1354,9 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<TextSearchRequest>,
     ) -> Result<String, ErrorData> {
-        input_gate::Gate::live().input_reporting_focus("nothing was clicked", |_| {
-            let area = area_from(request.output, request.window_id, request.region)?;
+        let area = input_gate::Gate::live()
+            .noting_refusals(|| area_from(request.output, request.window_id, request.region))?;
+        let (text, at) = input_gate::Gate::live().noting_refusals(|| {
             let sighting = self
                 .camera
                 .capture(
@@ -1472,15 +1389,15 @@ impl UmbrielServer {
                     })),
                 )
             })?;
-            let (x, y) = shot.screen_point(best.center_x, best.center_y);
-            let aimed = aiming::aim_at_text_found_in(&area, (x, y), &Desktop::fresh())
-                .map_err(refused_aim)?;
-            move_pointer_onto(&aimed)?;
-            input::click("left", false).map_err(failed)?;
-            Ok(aiming::describe_pointer_action(
-                &format!("clicked {:?}", best.text),
-                Some(&aimed),
+            Ok((
+                best.text.clone(),
+                shot.screen_point(best.center_x, best.center_y),
             ))
+        })?;
+        self.perform_input(input::Input::ClickFoundText {
+            text: &text,
+            found_in: &area,
+            at,
         })
     }
 
@@ -1974,7 +1891,7 @@ impl UmbrielServer {
 
     #[tool(description = "Read the current clipboard contents.")]
     fn clipboard_read(&self) -> Result<String, ErrorData> {
-        input::clipboard_read().map_err(failed)
+        clipboard::read().map_err(failed)
     }
 
     #[tool(description = "Replace the clipboard contents.")]
@@ -1982,7 +1899,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ClipboardWriteRequest>,
     ) -> Result<String, ErrorData> {
-        input::clipboard_write(&request.text).map_err(failed)?;
+        clipboard::write(&request.text).map_err(failed)?;
         Ok(format!(
             "copied {} characters",
             request.text.chars().count()

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A pointer or keyboard tool reports a bad argument (an unknown button, scroll direction or
+  key, or text that cannot be typed) before it checks focus or coordinates.
+- A click, scroll, drag or typing that fails partway says what had already happened, such as
+  `the pointer was moved to (17, 55) and left was pressed and may still be held down`.
+
+### Fixed
+
+- `mouse_click` with an unknown button is refused before the pointer moves. Previously the
+  pointer moved first.
+- Another tool call can no longer move the pointer between a click's or scroll's move and its
+  button press or wheel turn.
+- `click_text` clicks nothing when the session locks while the screen is being read.
+
 ## 0.5.1 (2026-12-26)
 
 ### Changed
