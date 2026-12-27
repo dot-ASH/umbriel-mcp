@@ -1,58 +1,14 @@
-use crate::register;
+use crate::harness::{
+    self, ConfigFile, Folders, Harness, OwnCli, SERVER_BINARY, SERVER_NAME, WhereRegistered,
+};
 use crate::update::{PackageManager, package_manager_of};
 use anyhow::{Context, Result, anyhow};
+use clap::ValueEnum;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstObjectProp, CstRootNode};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-
-const SERVER_NAME: &str = "umbriel";
-const SERVER_BINARY: &str = "umbriel-mcp";
-const CLAUDE_REMOVAL: [&str; 5] = ["mcp", "remove", "--scope", "user", SERVER_NAME];
-
-struct ConfigFile {
-    harness: &'static str,
-    path: PathBuf,
-    servers_key: &'static str,
-}
-
-fn config_files(home: &Path, config_home: &Path, pi_agent_folders: &[PathBuf]) -> Vec<ConfigFile> {
-    let file = |harness, path: PathBuf, servers_key| ConfigFile {
-        harness,
-        path,
-        servers_key,
-    };
-    let mut files: Vec<ConfigFile> = pi_agent_folders
-        .iter()
-        .map(|folder| file("pi", folder.join("mcp.json"), "mcpServers"))
-        .collect();
-    for name in ["opencode.json", "opencode.jsonc", "config.json"] {
-        files.push(file(
-            "opencode",
-            config_home.join("opencode").join(name),
-            "mcp",
-        ));
-    }
-    files.push(file("Cursor", home.join(".cursor/mcp.json"), "mcpServers"));
-    for (harness, folder) in [
-        ("VS Code", "Code"),
-        ("VS Code", "Code - OSS"),
-        ("VSCodium", "VSCodium"),
-    ] {
-        files.push(file(
-            harness,
-            config_home.join(folder).join("User/mcp.json"),
-            "servers",
-        ));
-    }
-    files.push(file(
-        "Zed",
-        config_home.join("zed/settings.json"),
-        "context_servers",
-    ));
-    files
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -159,9 +115,9 @@ fn invoked_executable() -> Result<(PathBuf, PathBuf)> {
     Ok((invoked, resolved))
 }
 
-fn claude_lists_umbriel_mcp() -> bool {
-    Command::new("claude")
-        .args(["mcp", "get", SERVER_NAME])
+fn lists_umbriel_mcp(cli: &OwnCli) -> bool {
+    Command::new(cli.program)
+        .args(cli.lookup)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -174,7 +130,7 @@ fn claude_lists_umbriel_mcp() -> bool {
 
 enum Step {
     EditFile(ConfigFile),
-    Claude,
+    AskItsCli(OwnCli),
     RemovePiDialog(PathBuf),
     RemoveBinary(PathBuf),
 }
@@ -184,15 +140,15 @@ impl Step {
         match self {
             Step::EditFile(file) => format!(
                 "{}: the \"{SERVER_NAME}\" server in {}",
-                file.harness,
+                file.owner,
                 file.path.display()
             ),
-            Step::Claude => {
-                format!(
-                    "Claude Code: the \"{SERVER_NAME}\" server (`claude {}`)",
-                    CLAUDE_REMOVAL.join(" ")
-                )
-            }
+            Step::AskItsCli(cli) => format!(
+                "{}: the \"{SERVER_NAME}\" server (`{} {}`)",
+                cli.owner,
+                cli.program,
+                cli.removal.join(" ")
+            ),
             Step::RemovePiDialog(path) => format!(
                 "pi: the umbriel-mcp approval dialog extension {}",
                 path.display()
@@ -208,22 +164,24 @@ impl Step {
                 write_in_place(&file.path, &without_entry(&text, file.servers_key)?)?;
                 Ok(format!(
                     "Removed umbriel from {} ({}).",
-                    file.harness,
+                    file.owner,
                     file.path.display()
                 ))
             }
-            Step::Claude => {
-                let _ = Command::new("claude")
-                    .args(CLAUDE_REMOVAL)
+            Step::AskItsCli(cli) => {
+                let _ = Command::new(cli.program)
+                    .args(cli.removal)
                     .stdin(Stdio::null())
                     .output();
-                if claude_lists_umbriel_mcp() {
+                if lists_umbriel_mcp(cli) {
                     return Err(anyhow!(
-                        "Claude Code still lists umbriel, probably in a project or local scope; \
-                         remove it by hand with `claude mcp remove umbriel`."
+                        "{} still lists umbriel, probably in a project or local scope; remove it \
+                         by hand with `{} mcp remove umbriel`.",
+                        cli.owner,
+                        cli.program
                     ));
                 }
-                Ok("Removed umbriel from Claude Code.".to_owned())
+                Ok(format!("Removed umbriel from {}.", cli.owner))
             }
             Step::RemovePiDialog(path) => std::fs::remove_file(path)
                 .map(|()| {
@@ -252,34 +210,44 @@ struct Plan {
     advice: Vec<String>,
 }
 
-fn plan(home: &Path, config_home: &Path, keep_binary: bool) -> Result<Plan> {
+fn plan_for_file(plan: &mut Plan, file: ConfigFile) {
+    let Ok(text) = std::fs::read_to_string(&file.path) else {
+        return;
+    };
+    match entry_in(&text, file.servers_key) {
+        Entry::Ours => plan.steps.push(Step::EditFile(file)),
+        Entry::Unreadable(error) if text.contains(SERVER_BINARY) => plan.by_hand.push(format!(
+            "{}: {} mentions umbriel-mcp but could not be read ({error}); remove the \
+             \"{SERVER_NAME}\" entry under \"{}\" by hand.",
+            file.owner,
+            file.path.display(),
+            file.servers_key
+        )),
+        _ => {}
+    }
+}
+
+fn plan(folders: &Folders, keep_binary: bool) -> Result<Plan> {
     let mut plan = Plan {
         steps: Vec::new(),
         by_hand: Vec::new(),
         advice: Vec::new(),
     };
-    let pi_agent_folders = register::every_pi_agent_folder();
-    for file in config_files(home, config_home, &pi_agent_folders) {
-        let Ok(text) = std::fs::read_to_string(&file.path) else {
-            continue;
-        };
-        match entry_in(&text, file.servers_key) {
-            Entry::Ours => plan.steps.push(Step::EditFile(file)),
-            Entry::Unreadable(error) if text.contains(SERVER_BINARY) => plan.by_hand.push(format!(
-                "{}: {} mentions umbriel-mcp but could not be read ({error}); remove the \
-                 \"{SERVER_NAME}\" entry under \"{}\" by hand.",
-                file.harness,
-                file.path.display(),
-                file.servers_key
-            )),
-            _ => {}
+    for harness in Harness::value_variants() {
+        match harness.where_registered(folders) {
+            WhereRegistered::InFiles(files) => {
+                for file in files {
+                    plan_for_file(&mut plan, file);
+                }
+            }
+            WhereRegistered::InItsOwnCli(cli) => {
+                if found_on_path(cli.program).is_some() && lists_umbriel_mcp(&cli) {
+                    plan.steps.push(Step::AskItsCli(cli));
+                }
+            }
         }
     }
-    if found_on_path("claude").is_some() && claude_lists_umbriel_mcp() {
-        plan.steps.push(Step::Claude);
-    }
-    for folder in &pi_agent_folders {
-        let dialog = register::pi_approval_dialog_in(folder);
+    for dialog in harness::pi_approval_dialogs() {
         if dialog.is_file() {
             plan.steps.push(Step::RemovePiDialog(dialog));
         }
@@ -342,7 +310,8 @@ fn uninstall(assume_yes: bool, keep_binary: bool) -> Result<bool> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
-    let plan = plan(&home, &config_home, keep_binary)?;
+    let folders = Folders { home, config_home };
+    let plan = plan(&folders, keep_binary)?;
     let registered = plan
         .steps
         .iter()
@@ -388,7 +357,7 @@ fn uninstall(assume_yes: bool, keep_binary: bool) -> Result<bool> {
     for advice in &plan.advice {
         println!("{advice}");
     }
-    let kept = leftovers(&config_home);
+    let kept = leftovers(&folders.config_home);
     if !kept.is_empty() {
         println!("Left in place; delete them yourself if you no longer want them:");
         for item in kept {

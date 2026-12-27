@@ -8,6 +8,20 @@ const KEYBINDS_TABLE: &str = "keybinds";
 const ACTION_FIELD: &str = "action";
 const REPEAT_FIELD: &str = "repeat";
 
+#[derive(Debug)]
+pub struct UserConfig {
+    pub file: PathBuf,
+    pub text: String,
+    pub included: Vec<(PathBuf, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Planned {
+    pub new_text: String,
+    pub summary: String,
+    pub caution: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct KeybindEdit {
     pub chord: String,
@@ -113,7 +127,7 @@ fn replace_field(table: &mut InlineTable, field: &str, mut replacement: Value) {
     }
 }
 
-pub fn plan_set_keybind(
+fn plan_set_keybind(
     config: &str,
     chord: &str,
     action: &str,
@@ -143,7 +157,7 @@ pub fn plan_set_keybind(
     })
 }
 
-pub fn plan_remove_keybind(config: &str, chord: &str) -> Result<KeybindEdit> {
+fn plan_remove_keybind(config: &str, chord: &str) -> Result<KeybindEdit> {
     let chord = require_text(chord, "key chord")?;
     let mut document = parse(config)?;
     let not_bound =
@@ -259,7 +273,7 @@ pub fn changed_lines(before: &str, after: &str) -> String {
         .join("\n")
 }
 
-pub fn included_files(config: &str) -> Vec<String> {
+fn included_files(config: &str) -> Vec<String> {
     let Ok(document) = config.parse::<DocumentMut>() else {
         return Vec::new();
     };
@@ -331,24 +345,19 @@ fn binds_chord(config: &str, chord: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn refuse_chords_owned_by_included_files(
-    config_file: &Path,
-    config: &str,
-    chord: &str,
-) -> Result<()> {
-    for listed in included_files(config) {
-        let included = resolve_included(config_file, &listed);
-        if let Ok(text) = std::fs::read_to_string(&included)
-            && binds_chord(&text, chord)
-        {
-            return Err(anyhow!(
-                "{chord} is bound in the included file {}; editing the main config would leave \
-                 two bindings for it, so nothing was changed. Edit that file instead.",
-                included.display()
-            ));
-        }
+fn refuse_chords_owned_by_included_files(config: &UserConfig, chord: &str) -> Result<()> {
+    match config
+        .included
+        .iter()
+        .find(|(_, text)| binds_chord(text, chord))
+    {
+        Some((included, _)) => Err(anyhow!(
+            "{chord} is bound in the included file {}; editing the main config would leave two \
+             bindings for it, so nothing was changed. Edit that file instead.",
+            included.display()
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn readable_validation_report(raw: &str, candidate: &Path, config_file: &Path) -> String {
@@ -458,15 +467,14 @@ pub struct PreparedChange {
 }
 
 impl PreparedChange {
-    #[cfg(test)]
-    pub fn for_tests(summary: &str) -> PreparedChange {
+    pub fn new(config: UserConfig, planned: Planned) -> PreparedChange {
         PreparedChange {
-            config_file: PathBuf::new(),
-            original: String::new(),
-            new_text: String::new(),
-            summary: summary.to_owned(),
-            change: format!("+ {summary}"),
-            caution: None,
+            change: changed_lines(&config.text, &planned.new_text),
+            config_file: config.file,
+            original: config.text,
+            new_text: planned.new_text,
+            summary: planned.summary,
+            caution: planned.caution,
             always_ask_because: None,
         }
     }
@@ -508,7 +516,7 @@ fn candidate_path(config_file: &Path) -> PathBuf {
     ))
 }
 
-fn check_with_umbriel(config_file: &Path, new_text: &str) -> Result<()> {
+pub fn check_with_umbriel(config_file: &Path, new_text: &str) -> Result<()> {
     let candidate = candidate_path(config_file);
     std::fs::write(&candidate, new_text)
         .with_context(|| format!("cannot write {}", candidate.display()))?;
@@ -533,34 +541,23 @@ fn check_with_umbriel(config_file: &Path, new_text: &str) -> Result<()> {
     })
 }
 
-pub fn load_user_config() -> Result<(PathBuf, String)> {
-    let config_file = user_config_file()?;
-    let original = std::fs::read_to_string(&config_file)
-        .with_context(|| format!("cannot read {}", config_file.display()))?;
-    Ok((config_file, original))
-}
-
-pub fn prepare(
-    config_file: PathBuf,
-    original: String,
-    new_text: String,
-    summary: String,
-    caution: Option<String>,
-) -> Result<Option<PreparedChange>> {
-    if new_text == original {
-        return Ok(None);
-    }
-    check_with_umbriel(&config_file, &new_text)?;
-    let change = changed_lines(&original, &new_text);
-    Ok(Some(PreparedChange {
-        config_file,
-        original,
-        new_text,
-        summary,
-        change,
-        caution,
-        always_ask_because: None,
-    }))
+pub fn load_user_config() -> Result<UserConfig> {
+    let file = user_config_file()?;
+    let text = std::fs::read_to_string(&file)
+        .with_context(|| format!("cannot read {}", file.display()))?;
+    let included = included_files(&text)
+        .iter()
+        .map(|listed| resolve_included(&file, listed))
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some((path, text))
+        })
+        .collect();
+    Ok(UserConfig {
+        file,
+        text,
+        included,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -653,34 +650,37 @@ fn was(previous: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-pub fn prepare_set_keybind(
+pub fn plan_binding(
+    config: &UserConfig,
     chord: &str,
     action: &str,
     repeat: Option<bool>,
-) -> Result<Option<PreparedChange>> {
-    let (config_file, original) = load_user_config()?;
-    refuse_chords_owned_by_included_files(&config_file, &original, chord)?;
-    let edit = plan_set_keybind(&original, chord, action, repeat)?;
-    let summary = format!(
-        "Bind {} to {}{}",
-        edit.chord,
-        action.trim(),
-        was(edit.previous.as_deref())
-    );
-    prepare(config_file, original, edit.new_text, summary, None)
+) -> Result<Planned> {
+    refuse_chords_owned_by_included_files(config, chord)?;
+    let edit = plan_set_keybind(&config.text, chord, action, repeat)?;
+    Ok(Planned {
+        summary: format!(
+            "Bind {} to {}{}",
+            edit.chord,
+            action.trim(),
+            was(edit.previous.as_deref())
+        ),
+        new_text: edit.new_text,
+        caution: None,
+    })
 }
 
-pub fn prepare_remove_keybind(chord: &str) -> Result<PreparedChange> {
-    let (config_file, original) = load_user_config()?;
-    refuse_chords_owned_by_included_files(&config_file, &original, chord)?;
-    let edit = plan_remove_keybind(&original, chord)?;
-    let summary = format!(
-        "Remove the binding for {}{}",
-        edit.chord,
-        was(edit.previous.as_deref())
-    );
-    prepare(config_file, original, edit.new_text, summary, None)?.ok_or_else(|| {
-        anyhow!("{chord} is not bound in the Umbriel config, so nothing was removed")
+pub fn plan_unbinding(config: &UserConfig, chord: &str) -> Result<Planned> {
+    refuse_chords_owned_by_included_files(config, chord)?;
+    let edit = plan_remove_keybind(&config.text, chord)?;
+    Ok(Planned {
+        summary: format!(
+            "Remove the binding for {}{}",
+            edit.chord,
+            was(edit.previous.as_deref())
+        ),
+        new_text: edit.new_text,
+        caution: None,
     })
 }
 

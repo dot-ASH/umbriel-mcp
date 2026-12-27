@@ -1,4 +1,4 @@
-use crate::config_edit::{PreparedChange, load_user_config, prepare};
+use crate::config_edit::Planned;
 use crate::setting::toml_value;
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value as Json};
@@ -7,12 +7,6 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 const RULE_LIST_TYPE: &str = "array_of_tables";
 const MATCH_FIELD: &str = "match";
 const SECTION_TYPES: [&str; 2] = ["table", "map"];
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PlannedRule {
-    pub new_text: String,
-    pub summary: String,
-}
 
 fn path_of(option: &Json) -> &str {
     option
@@ -208,15 +202,17 @@ fn entry_index(entries: Option<&ArrayOfTables>, list: &str, position: usize) -> 
     Ok(position - 1)
 }
 
-pub fn plan_add(config: &str, list: &str, fields: Vec<(String, Value)>) -> Result<PlannedRule> {
+pub fn plan_add(config: &str, list: &str, fields: Vec<(String, Value)>) -> Result<Planned> {
+    let caution = caution_for(list, &fields);
     let mut document = parse(config)?;
     let entries = entries_for_adding(&mut document, list)?;
     let entry = entry_table(fields);
     let summary = format!("Add {list} #{}: {}", entries.len() + 1, describe(&entry));
     entries.push(entry);
-    Ok(PlannedRule {
+    Ok(Planned {
         new_text: document.to_string(),
         summary,
+        caution,
     })
 }
 
@@ -225,7 +221,8 @@ pub fn plan_replace(
     list: &str,
     position: usize,
     fields: Vec<(String, Value)>,
-) -> Result<PlannedRule> {
+) -> Result<Planned> {
+    let caution = caution_for(list, &fields);
     let mut document = parse(config)?;
     let entries = existing_entries(&mut document, list);
     let index = entry_index(entries.as_deref(), list, position)?;
@@ -243,13 +240,14 @@ pub fn plan_replace(
         describe(slot)
     );
     *slot = replacement;
-    Ok(PlannedRule {
+    Ok(Planned {
         new_text: document.to_string(),
         summary,
+        caution,
     })
 }
 
-pub fn plan_remove(config: &str, list: &str, position: usize) -> Result<PlannedRule> {
+pub fn plan_remove(config: &str, list: &str, position: usize) -> Result<Planned> {
     let mut document = parse(config)?;
     let entries = existing_entries(&mut document, list);
     let index = entry_index(entries.as_deref(), list, position)?;
@@ -259,9 +257,10 @@ pub fn plan_remove(config: &str, list: &str, position: usize) -> Result<PlannedR
         describe(entries.get(index).expect("index checked above"))
     );
     entries.remove(index);
-    Ok(PlannedRule {
+    Ok(Planned {
         new_text: document.to_string(),
         summary,
+        caution: None,
     })
 }
 
@@ -312,49 +311,6 @@ fn caution_for(list: &str, fields: &[(String, Value)]) -> Option<String> {
 
 pub fn fields_for_in(options: &[Json], list: &str, rule: &Json) -> Result<Vec<(String, Value)>> {
     checked_fields(options, list.trim(), rule)
-}
-
-pub fn prepare_add(list: &str, fields: Vec<(String, Value)>) -> Result<Option<PreparedChange>> {
-    let caution = caution_for(list, &fields);
-    let (config_file, original) = load_user_config()?;
-    let planned = plan_add(&original, list, fields)?;
-    prepare(
-        config_file,
-        original,
-        planned.new_text,
-        planned.summary,
-        caution,
-    )
-}
-
-pub fn prepare_replace(
-    list: &str,
-    position: usize,
-    fields: Vec<(String, Value)>,
-) -> Result<Option<PreparedChange>> {
-    let caution = caution_for(list, &fields);
-    let (config_file, original) = load_user_config()?;
-    let planned = plan_replace(&original, list, position, fields)?;
-    prepare(
-        config_file,
-        original,
-        planned.new_text,
-        planned.summary,
-        caution,
-    )
-}
-
-pub fn prepare_remove(list: &str, position: usize) -> Result<PreparedChange> {
-    let (config_file, original) = load_user_config()?;
-    let planned = plan_remove(&original, list.trim(), position)?;
-    prepare(
-        config_file,
-        original,
-        planned.new_text,
-        planned.summary,
-        None,
-    )?
-    .ok_or_else(|| anyhow!("removing {list} #{position} would not change the config"))
 }
 
 #[cfg(test)]

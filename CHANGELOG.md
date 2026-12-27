@@ -8,6 +8,8 @@
   key, or text that cannot be typed) before it checks focus or coordinates.
 - A click, scroll, drag or typing that fails partway says what had already happened, such as
   `the pointer was moved to (17, 55) and left was pressed and may still be held down`.
+- `run_action` with `window-focus` or `window-focus-warp` is checked like `focus_window`: it
+  returns once the window has keyboard focus, and is an error when focus does not move.
 
 ### Fixed
 

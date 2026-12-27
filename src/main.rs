@@ -11,10 +11,12 @@ mod config_edit;
 mod desktop;
 mod doctor;
 mod handles;
+mod harness;
 mod input;
 mod input_gate;
 mod ipc;
 mod keyboard;
+mod launching;
 mod listing;
 mod live_state;
 mod placement;
@@ -27,6 +29,7 @@ mod screen;
 mod seat;
 mod setting;
 mod text_search;
+mod tool_policy;
 mod uninstall;
 mod update;
 mod wayland_display;
@@ -36,7 +39,6 @@ mod workspaces;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use capture_target::{CaptureTarget, Purpose};
-use capturing::Tools;
 use clap::Parser;
 use desktop::Desktop;
 use profile::Profile;
@@ -61,28 +63,6 @@ fn as_pretty_json(value: serde_json::Value) -> Result<String, ErrorData> {
 }
 
 const DEFAULT_KEPT_BACKUPS: u32 = 5;
-const FOCUS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-const FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(25);
-
-fn wait_for_keyboard_focus(window_id: &str, pointer_was_warped: bool) -> anyhow::Result<String> {
-    let deadline = std::time::Instant::now() + FOCUS_WAIT;
-    loop {
-        let holder = seat::keyboard_holder_now();
-        if holder.window_id() == Some(window_id) {
-            return Ok(format!("ok: {window_id} now has keyboard focus"));
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(anyhow::anyhow!(
-                "window {window_id} did not receive keyboard focus within {} seconds ({}). {} \
-                 Typing now would not reach {window_id}.",
-                FOCUS_WAIT.as_secs(),
-                holder.who_holds_it(),
-                seat::why_focus_did_not_move(&holder, pointer_was_warped)
-            ));
-        }
-        std::thread::sleep(FOCUS_POLL);
-    }
-}
 
 fn crashed_tool_error(tool: &str, crash: tokio::task::JoinError) -> ErrorData {
     let reason = match crash.try_into_panic() {
@@ -102,17 +82,14 @@ fn crashed_tool_error(tool: &str, crash: tokio::task::JoinError) -> ErrorData {
     )
 }
 
-fn start_program(launch: &approval::Launch) -> Result<(), ErrorData> {
-    match launch {
-        approval::Launch::App(command) => {
-            ipc::perform(&actions::CompositorAction::spawn(command)).map_err(failed)
-        }
-        approval::Launch::Action(action) => ipc::perform_text(action).map_err(failed),
-    }
-}
-
 fn tool_answer(answer: Result<String, String>) -> Result<String, ErrorData> {
     answer.map_err(|reason| ErrorData::internal_error(reason, None))
+}
+
+fn checked(request: checked_actions::Request) -> Result<String, ErrorData> {
+    tool_answer(tokio::task::block_in_place(|| {
+        checked_actions::perform(&checked_actions::LiveUmbriel, request)
+    }))
 }
 
 fn workspaces_of(desktop: &Desktop) -> Result<&[workspaces::Workspace], ErrorData> {
@@ -357,25 +334,18 @@ fn marked_as_error(error: ErrorData) -> CallToolResponse {
     result.into()
 }
 
-fn with_facts(mut result: CallToolResult, facts: serde_json::Value) -> CallToolResult {
-    result.structured_content = Some(facts);
+fn as_result(answer: capturing::Answer) -> CallToolResult {
+    let picture = answer
+        .picture
+        .map(|jpeg| ContentBlock::image(BASE64_STANDARD.encode(jpeg), "image/jpeg"));
+    let mut result = CallToolResult::success(
+        picture
+            .into_iter()
+            .chain([ContentBlock::text(answer.text)])
+            .collect(),
+    );
+    result.structured_content = Some(answer.facts);
     result
-}
-
-fn saved_where(
-    save_to: Option<&str>,
-    shot: &screen::Capture,
-) -> Result<Option<std::path::PathBuf>, ErrorData> {
-    save_to
-        .map(|path| saving::save_png(path, &shot.native_png))
-        .transpose()
-        .map_err(|error| ErrorData::invalid_params(format!("{error:#}"), None))
-}
-
-fn saved_note(saved_to: Option<&std::path::Path>) -> String {
-    saved_to
-        .map(|path| format!("\nSaved the full-resolution capture to {}.", path.display()))
-        .unwrap_or_default()
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -568,10 +538,10 @@ struct LayoutRequest {
 struct UmbrielServer {
     profile: Profile,
     keep_backups: usize,
-    pending_changes: Arc<approval::PendingChanges>,
+    config_approvals: Arc<approval::Approvals<config_edit::PreparedChange>>,
     recorder: Arc<recording::Recorder>,
     camera: Arc<capturing::Camera>,
-    pending_launches: Arc<approval::PendingLaunches>,
+    launch_approvals: Arc<approval::Approvals<launching::Launch>>,
 }
 
 enum Chosen {
@@ -627,10 +597,10 @@ impl UmbrielServer {
         Self {
             profile,
             keep_backups: keep_backups as usize,
-            pending_changes: Arc::default(),
+            config_approvals: Arc::default(),
             recorder: Arc::default(),
             camera: Arc::default(),
-            pending_launches: Arc::default(),
+            launch_approvals: Arc::default(),
         }
     }
 
@@ -665,11 +635,11 @@ impl UmbrielServer {
                 purpose,
             )
         };
-        match approval::ask_what_to_capture(peer, purpose, &choices, ask_length)
+        match capture_target::ask_what_to_capture(peer, purpose, &choices, ask_length)
             .await
             .map_err(failed)?
         {
-            approval::CaptureAnswer::Chosen {
+            capture_target::CaptureAnswer::Chosen {
                 target,
                 seconds: chosen_seconds,
             } => {
@@ -685,10 +655,10 @@ impl UmbrielServer {
                     seconds,
                 })
             }
-            approval::CaptureAnswer::NotChosen(message) => {
+            capture_target::CaptureAnswer::NotChosen(message) => {
                 Err(ErrorData::invalid_request(message, None))
             }
-            approval::CaptureAnswer::NoDialog => {
+            capture_target::CaptureAnswer::NoDialog => {
                 let length_question = if ask_length {
                     format!(
                         " Also ask how long to record (default {}) and pass it as \
@@ -711,24 +681,46 @@ impl UmbrielServer {
     async fn launch_after_asking(
         &self,
         peer: &Peer<RoleServer>,
-        launch: approval::Launch,
+        launch: launching::Launch,
     ) -> Result<String, ErrorData> {
-        match approval::ask_before_launching(peer, &self.pending_launches, &launch)
+        self.launch_approvals
+            .ask_then_finish(peer, launch, launching::start)
             .await
-            .map_err(failed)?
-        {
-            approval::LaunchDecision::Start { asked } => {
-                start_program(&launch)?;
-                let how = if asked {
-                    ""
-                } else {
-                    " without asking, because the user allowed starting programs for the rest of \
-                     this session"
+            .map_err(failed)
+    }
+
+    async fn capture_what_was_asked(
+        &self,
+        peer: &Peer<RoleServer>,
+        request: &CaptureRequest,
+        take: impl FnOnce(&capturing::CaptureOrder) -> anyhow::Result<capturing::Answer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        input_gate::Gate::live()
+            .capture(async {
+                let area = match self.area_to_capture(peer, request).await? {
+                    Ok(area) => area,
+                    Err(message) => return Ok(nothing_taken(message)),
                 };
-                Ok(format!("Started {:?}{how}.", launch.program()))
-            }
-            approval::LaunchDecision::HeldForConfirmation(message) => Ok(message),
-        }
+                take(&capturing::CaptureOrder {
+                    area: &area,
+                    max_width: request.max_width,
+                    save_to: request.save_to.as_deref(),
+                })
+                .map(|answer| input_gate::Captured::Taken(as_result(answer)))
+                .map_err(failed)
+            })
+            .await
+    }
+
+    async fn watch<Seen: Send + 'static>(
+        &self,
+        watching: impl FnOnce(&capturing::Camera) -> anyhow::Result<Seen> + Send + 'static,
+    ) -> Result<Seen, ErrorData> {
+        let camera = Arc::clone(&self.camera);
+        tokio::task::spawn_blocking(move || watching(&camera))
+            .await
+            .map_err(|cause| failed(cause.into()))?
+            .map_err(failed)
     }
 
     async fn area_to_capture(
@@ -769,7 +761,7 @@ impl UmbrielServer {
     ) -> Result<String, ErrorData> {
         let desk = config_change::Live {
             peer,
-            pending: &self.pending_changes,
+            approvals: &self.config_approvals,
             keep_backups: self.keep_backups,
         };
         config_change::perform(&desk, self.profile, change).await
@@ -918,48 +910,23 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::SwitchWorkspace {
-                workspace: target.workspace,
-                output: target.output,
-            },
-        ))
+        checked(checked_actions::Request::SwitchWorkspace {
+            workspace: target.workspace,
+            output: target.output,
+        })
     }
 
     #[tool(
         description = "Focus a window by id, optionally warping the pointer onto it. Returns only once the window has keyboard focus, so typing right after goes to it; fails if focus does not move (for example while the screen is locked)."
     )]
-    async fn focus_window(
+    fn focus_window(
         &self,
         Parameters(target): Parameters<FocusTarget>,
     ) -> Result<String, ErrorData> {
-        let warp_cursor = target.warp_cursor.unwrap_or(false);
-        let verb = if warp_cursor {
-            "window-focus-warp"
-        } else {
-            "window-focus"
-        };
-        let window_id = target.window_id.trim().to_owned();
-        let holder = seat::keyboard_holder_now();
-        if let Some(reason) = holder.why_nothing_else_can_take_it()
-            && holder != seat::KeyboardHolder::Nobody
-        {
-            return Err(failed(anyhow::anyhow!(
-                "did not focus window {window_id}: {reason} ({}).",
-                holder.who_holds_it()
-            )));
-        }
-        ipc::perform(&actions::CompositorAction::on_window(
-            verb,
-            Some(&window_id),
-        ))
-        .map_err(failed)?;
-        let waited =
-            tokio::task::spawn_blocking(move || wait_for_keyboard_focus(&window_id, warp_cursor))
-                .await
-                .map_err(|error| failed(anyhow::anyhow!("the focus check failed: {error}")))?;
-        waited.map_err(failed)
+        checked(checked_actions::Request::Focus {
+            window_id: target.window_id,
+            warp_pointer: target.warp_cursor.unwrap_or(false),
+        })
     }
 
     #[tool(description = "Ask a window to close; acts on the focused window when no id is given.")]
@@ -967,12 +934,9 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::Close {
-                window_id: target.window_id,
-            },
-        ))
+        checked(checked_actions::Request::Close {
+            window_id: target.window_id,
+        })
     }
 
     #[tool(
@@ -982,12 +946,9 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::Kill {
-                window_id: target.window_id,
-            },
-        ))
+        checked(checked_actions::Request::Kill {
+            window_id: target.window_id,
+        })
     }
 
     #[tool(
@@ -997,14 +958,11 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::MoveWindow {
-                workspace: target.workspace,
-                output: target.output,
-                silently: false,
-            },
-        ))
+        checked(checked_actions::Request::MoveWindow {
+            workspace: target.workspace,
+            output: target.output,
+            silently: false,
+        })
     }
 
     #[tool(
@@ -1019,10 +977,7 @@ impl UmbrielServer {
                 .require_keyboard_focus(id, "nothing was toggled")
                 .map_err(|reason| ErrorData::invalid_params(reason, None))?;
         }
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::ToggleFullscreen { window_id: None },
-        ))
+        checked(checked_actions::Request::ToggleFullscreen { window_id: None })
     }
 
     #[tool(description = "Float or tile a window; acts on the focused window when no id is given.")]
@@ -1030,12 +985,9 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::ToggleFloating {
-                window_id: target.window_id,
-            },
-        ))
+        checked(checked_actions::Request::ToggleFloating {
+            window_id: target.window_id,
+        })
     }
 
     #[tool(
@@ -1047,13 +999,10 @@ impl UmbrielServer {
     ) -> Result<String, ErrorData> {
         let edge = checked_actions::ResizeEdge::named(&request.edge)
             .map_err(|reason| ErrorData::invalid_params(reason, None))?;
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::Resize {
-                edge,
-                delta: request.delta,
-            },
-        ))
+        checked(checked_actions::Request::Resize {
+            edge,
+            delta: request.delta,
+        })
     }
 
     #[tool(
@@ -1063,18 +1012,12 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<LayoutRequest>,
     ) -> Result<String, ErrorData> {
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::SetLayout { mode: request.mode },
-        ))
+        checked(checked_actions::Request::SetLayout { mode: request.mode })
     }
 
     #[tool(description = "Toggle the workspace overview.")]
     fn toggle_overview(&self) -> Result<String, ErrorData> {
-        tool_answer(checked_actions::perform(
-            &checked_actions::LiveUmbriel,
-            checked_actions::Request::ToggleOverview,
-        ))
+        checked(checked_actions::Request::ToggleOverview)
     }
 
     #[tool(
@@ -1086,12 +1029,12 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<SpawnRequest>,
     ) -> Result<String, ErrorData> {
-        self.launch_after_asking(&peer, approval::Launch::App(request.command))
+        self.launch_after_asking(&peer, launching::Launch::App(request.command))
             .await
     }
 
     #[tool(
-        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) ask the user first, like launch_app. Switching or moving to a workspace (silently or by column too), toggling floating, fullscreen or the overview, resizing, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
+        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) ask the user first, like launch_app. Focusing a window, switching or moving to a workspace (silently or by column too), toggling floating, fullscreen or the overview, resizing, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
     )]
     async fn run_action(
         &self,
@@ -1104,13 +1047,12 @@ impl UmbrielServer {
             .map_err(refused)?;
         if profile::is_spawn_action(&request.action) {
             return self
-                .launch_after_asking(&peer, approval::Launch::Action(request.action))
+                .launch_after_asking(&peer, launching::Launch::Action(request.action))
                 .await;
         }
-        tool_answer(checked_actions::perform_raw(
-            &checked_actions::LiveUmbriel,
-            &request.action,
-        ))
+        tool_answer(tokio::task::block_in_place(|| {
+            checked_actions::perform_raw(&checked_actions::LiveUmbriel, &request.action)
+        }))
     }
 
     #[tool(
@@ -1121,15 +1063,13 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<LaunchConfirmation>,
     ) -> Result<String, ErrorData> {
-        let launch = self
-            .pending_launches
-            .take(&request.confirmation)
-            .map_err(failed)?;
-        if request.allow_rest_of_session == Some(true) {
-            self.pending_launches.allow_rest_of_session();
-        }
-        start_program(&launch)?;
-        Ok(format!("Started {:?}.", launch.program()))
+        let consent = approval::Consent {
+            terms: (),
+            allow_rest_of_session: request.allow_rest_of_session == Some(true),
+        };
+        self.launch_approvals
+            .confirm(&request.confirmation, consent, launching::start)
+            .map_err(failed)
     }
 
     #[tool(
@@ -1219,43 +1159,10 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        input_gate::Gate::live()
-            .capture(async {
-                let area = match self.area_to_capture(&peer, &request).await? {
-                    Ok(area) => area,
-                    Err(message) => return Ok(nothing_taken(message)),
-                };
-                let max_width = request.max_width.unwrap_or(screen::DEFAULT_MAX_WIDTH);
-                let sighting = self
-                    .camera
-                    .capture(
-                        &capturing::LiveTools,
-                        &area,
-                        max_width,
-                        capturing::Place::WithHandle,
-                    )
-                    .map_err(failed)?;
-                let shot = &sighting.shot;
-                let notes = &sighting.notes;
-                let remembered = sighting.remembered().expect("a capture with a handle");
-                let saved_to = saved_where(request.save_to.as_deref(), shot)?;
-                let result = CallToolResult::success(vec![
-                    ContentBlock::image(
-                        BASE64_STANDARD.encode(shot.jpeg().map_err(failed)?),
-                        "image/jpeg",
-                    ),
-                    ContentBlock::text(format!(
-                        "{}{}",
-                        capturing::capture_description(shot, notes, remembered),
-                        saved_note(saved_to.as_deref())
-                    )),
-                ]);
-                Ok(input_gate::Captured::Taken(with_facts(
-                    result,
-                    capturing::capture_facts(&area, shot, notes, saved_to.as_deref(), remembered),
-                )))
-            })
-            .await
+        self.capture_what_was_asked(&peer, &request, |order| {
+            self.camera.screenshot(&capturing::LiveTools, order)
+        })
+        .await
     }
 
     #[tool(
@@ -1266,47 +1173,11 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        input_gate::Gate::live()
-            .capture(async {
-                let area = match self.area_to_capture(&peer, &request).await? {
-                    Ok(area) => area,
-                    Err(message) => return Ok(nothing_taken(message)),
-                };
-                let max_width = request.max_width.unwrap_or(screen::DEFAULT_MAX_WIDTH);
-                let sighting = self
-                    .camera
-                    .capture(
-                        &capturing::LiveTools,
-                        &area,
-                        max_width,
-                        capturing::Place::NoHandle,
-                    )
-                    .map_err(failed)?;
-                let shot = &sighting.shot;
-                let notes = &sighting.notes;
-                let recognised = capturing::LiveTools
-                    .read_text(&shot.native_png)
-                    .map_err(failed)?;
-                let remembered = self.camera.keep(&area, shot, &capturing::LiveTools);
-                let remembered = &remembered;
-                let saved_to = saved_where(request.save_to.as_deref(), shot)?;
-                let result = CallToolResult::success(vec![
-                    ContentBlock::image(
-                        BASE64_STANDARD.encode(shot.jpeg().map_err(failed)?),
-                        "image/jpeg",
-                    ),
-                    ContentBlock::text(format!(
-                        "{}{}\n\nOCR text:\n{recognised}",
-                        capturing::capture_description(shot, notes, remembered),
-                        saved_note(saved_to.as_deref())
-                    )),
-                ]);
-                let mut facts =
-                    capturing::capture_facts(&area, shot, notes, saved_to.as_deref(), remembered);
-                facts["text"] = serde_json::json!(recognised);
-                Ok(input_gate::Captured::Taken(with_facts(result, facts)))
-            })
-            .await
+        self.capture_what_was_asked(&peer, &request, |order| {
+            self.camera
+                .screenshot_with_text(&capturing::LiveTools, order)
+        })
+        .await
     }
 
     #[tool(
@@ -1318,32 +1189,10 @@ impl UmbrielServer {
     ) -> Result<CallToolResult, ErrorData> {
         input_gate::Gate::live().capture_now(|| {
             let area = area_from(request.output, request.window_id, request.region)?;
-            let sighting = self
-                .camera
-                .capture(
-                    &capturing::LiveTools,
-                    &area,
-                    screen::DEFAULT_MAX_WIDTH,
-                    capturing::Place::NoHandle,
-                )
-                .map_err(failed)?;
-            let shot = &sighting.shot;
-            let found = capturing::LiveTools
-                .search_text(&shot.native_png, &request.target)
-                .map_err(failed)?;
-            let text = if found.matches.is_empty() {
-                capturing::miss_described(&request.target, &area, shot, &found.closest)
-            } else {
-                capturing::matches_described(shot, &found.matches)
-            };
-            Ok(input_gate::Captured::Taken(with_facts(
-                CallToolResult::success(vec![ContentBlock::text(text)]),
-                serde_json::json!({
-                    "area": capturing::area_facts(&area),
-                    "matches": capturing::match_facts(shot, &found.matches),
-                    "closest": capturing::match_facts(shot, &found.closest)
-                }),
-            )))
+            self.camera
+                .find_text(&capturing::LiveTools, &area, &request.target)
+                .map(|answer| input_gate::Captured::Taken(as_result(answer)))
+                .map_err(failed)
         })
     }
 
@@ -1354,50 +1203,18 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<TextSearchRequest>,
     ) -> Result<String, ErrorData> {
-        let area = input_gate::Gate::live()
-            .noting_refusals(|| area_from(request.output, request.window_id, request.region))?;
-        let (text, at) = input_gate::Gate::live().noting_refusals(|| {
-            let sighting = self
+        let (area, found) = input_gate::Gate::live().noting_refusals(|| {
+            let area = area_from(request.output, request.window_id, request.region)?;
+            let found = self
                 .camera
-                .capture(
-                    &capturing::LiveTools,
-                    &area,
-                    screen::DEFAULT_MAX_WIDTH,
-                    capturing::Place::NoHandle,
-                )
-                .map_err(failed)?;
-            let shot = &sighting.shot;
-            if !shot.shown_on_screen {
-                return Err(ErrorData::invalid_params(
-                    format!(
-                        "{} is not on screen, so a click would land on whatever covers it; switch to \
-                     its workspace or call focus_window first",
-                        area.describe()
-                    ),
-                    None,
-                ));
-            }
-            let found = capturing::LiveTools
-                .search_text(&shot.native_png, &request.target)
-                .map_err(failed)?;
-            let best = found.matches.first().ok_or_else(|| {
-                ErrorData::internal_error(
-                    capturing::miss_described(&request.target, &area, shot, &found.closest),
-                    Some(serde_json::json!({
-                        "area": capturing::area_facts(&area),
-                        "closest": capturing::match_facts(shot, &found.closest)
-                    })),
-                )
-            })?;
-            Ok((
-                best.text.clone(),
-                shot.screen_point(best.center_x, best.center_y),
-            ))
+                .text_to_click(&capturing::LiveTools, &area, &request.target)
+                .map_err(|nothing| ErrorData::internal_error(nothing.reason, nothing.facts))?;
+            Ok::<_, ErrorData>((area, found))
         })?;
         self.perform_input(input::Input::ClickFoundText {
-            text: &text,
+            text: &found.text,
             found_in: &area,
-            at,
+            at: found.center,
         })
     }
 
@@ -1410,80 +1227,20 @@ impl UmbrielServer {
     ) -> Result<CallToolResult, ErrorData> {
         let waiting = async {
             let area = area_from(request.output, request.window_id, request.region)?;
-            let timeout = capturing::bounded(
-                request.timeout_ms,
-                capturing::DEFAULT_WAIT,
-                capturing::LONGEST_WAIT,
-            );
-            let camera = Arc::clone(&self.camera);
-            let target = request.target.clone();
-            let waited_area = area.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
+            self.watch(move |camera| {
                 camera.wait_for_text(
                     &capturing::LiveTools,
-                    &waited_area,
-                    &target,
-                    timeout,
-                    screen::DEFAULT_MAX_WIDTH,
+                    &area,
+                    &request.target,
+                    request.timeout_ms,
                 )
             })
             .await
-            .map_err(|cause| failed(cause.into()))?
-            .map_err(failed)?;
-            Ok((area, timeout, outcome))
         };
-        let report = |(area, timeout, outcome): (
-            screen::Area,
-            std::time::Duration,
-            capturing::TextWait,
-        ),
-                      reading_after_wait: &input_gate::Reading| {
-            let (text, facts) = match outcome {
-                capturing::TextWait::Found {
-                    matches,
-                    sighting,
-                    after,
-                } => {
-                    let shot = &sighting.shot;
-                    let mut lines = vec![
-                        format!(
-                            "{:?} appeared after {}.",
-                            request.target,
-                            capturing::seconds(after)
-                        ),
-                        capturing::matches_described(shot, &matches),
-                    ];
-                    lines.extend(sighting.notes.iter().cloned());
-                    let facts = serde_json::json!({
-                        "found": true,
-                        "after_ms": after.as_millis() as u64,
-                        "area": capturing::area_facts(&area),
-                        "matches": capturing::match_facts(shot, &matches),
-                    });
-                    (lines.join("\n"), facts)
-                }
-                capturing::TextWait::NotFound {
-                    attempts,
-                    sighting,
-                    closest,
-                } => {
-                    let last_look = &sighting.shot;
-                    let why = reading_after_wait.why_nothing_changed(&area);
-                    (
-                        format!(
-                            "{} within {} ({attempts} looks). Why: {why}.",
-                            capturing::miss_described(&request.target, &area, last_look, &closest),
-                            capturing::seconds(timeout)
-                        ),
-                        serde_json::json!({"found": false, "area": capturing::area_facts(&area), "matches": [],
-                                       "closest": capturing::match_facts(last_look, &closest), "why": why}),
-                    )
-                }
-            };
-            Ok(with_facts(
-                CallToolResult::success(vec![ContentBlock::text(text)]),
-                facts,
-            ))
+        let report = |wait: capturing::TextWait, reading_after_wait: &input_gate::Reading| {
+            Ok(as_result(wait.answer(|area| {
+                reading_after_wait.why_nothing_changed(area)
+            })))
         };
         input_gate::Gate::live().wait(waiting, report).await
     }
@@ -1497,116 +1254,23 @@ impl UmbrielServer {
     ) -> Result<CallToolResult, ErrorData> {
         let waiting = async {
             let area = area_from(request.output, request.window_id, request.region)?;
-            let timeout = capturing::bounded(
-                request.timeout_ms,
-                capturing::DEFAULT_WAIT,
-                capturing::LONGEST_WAIT,
-            );
-            let settle = capturing::bounded(
-                request.settle_ms,
-                capturing::DEFAULT_SETTLE,
-                capturing::LONGEST_SETTLE,
-            );
-            let camera = Arc::clone(&self.camera);
-            let waited_area = area.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
+            self.watch(move |camera| {
                 camera.wait_for_change(
                     &capturing::LiveTools,
-                    &waited_area,
-                    timeout,
-                    settle,
-                    screen::DEFAULT_MAX_WIDTH,
+                    &area,
+                    request.timeout_ms,
+                    request.settle_ms,
                 )
             })
             .await
-            .map_err(|cause| failed(cause.into()))?
-            .map_err(failed)?;
-            Ok((area, timeout, outcome))
         };
-        let report = |(area, timeout, outcome): (
-            screen::Area,
-            std::time::Duration,
-            capturing::ChangeWait,
-        ),
-                      reading_after_wait: &input_gate::Reading| {
-            let (sighting, summary, change) = match outcome {
-                capturing::ChangeWait::Settled {
-                    sighting,
-                    changed_after,
-                    settled_after,
-                } => {
-                    let summary = format!(
-                        "{} changed after {} and settled after {}.",
-                        area.describe(),
-                        capturing::seconds(changed_after),
-                        capturing::seconds(settled_after)
-                    );
-                    let change = serde_json::json!({
-                        "changed": true, "settled": true,
-                        "changed_after_ms": changed_after.as_millis() as u64,
-                        "settled_after_ms": settled_after.as_millis() as u64,
-                    });
-                    (sighting, summary, change)
-                }
-                capturing::ChangeWait::StillChanging {
-                    sighting,
-                    changed_after,
-                } => {
-                    let summary = format!(
-                        "{} changed after {} but was still changing at the {} timeout (an \
-                     animation or a loading indicator); this is the latest picture.",
-                        area.describe(),
-                        capturing::seconds(changed_after),
-                        capturing::seconds(timeout)
-                    );
-                    let change = serde_json::json!({
-                        "changed": true, "settled": false,
-                        "changed_after_ms": changed_after.as_millis() as u64,
-                    });
-                    (sighting, summary, change)
-                }
-                capturing::ChangeWait::Unchanged {
-                    since,
-                    compared_with_earlier_capture,
-                } => {
-                    let compared_with = if compared_with_earlier_capture {
-                        "your previous capture"
-                    } else {
-                        "the first look (there was no earlier capture of it to compare with)"
-                    };
-                    let why = reading_after_wait.why_nothing_changed(&area);
-                    let text = format!(
-                        "{} did not change within {}; it still matches {compared_with} from {}. \
-                     Why: {why}.",
-                        area.describe(),
-                        capturing::seconds(timeout),
-                        screen::clock_time(since)
-                    );
-                    return Ok(with_facts(
-                        CallToolResult::success(vec![ContentBlock::text(text)]),
-                        serde_json::json!({"changed": false, "area": capturing::area_facts(&area), "why": why}),
-                    ));
-                }
-            };
-            let shot = &sighting.shot;
-            let notes = &sighting.notes;
-            let remembered = self.camera.keep(&area, shot, &capturing::LiveTools);
-            let remembered = &remembered;
-            let mut facts = capturing::capture_facts(&area, shot, notes, None, remembered);
-            facts["change"] = change;
-            Ok(with_facts(
-                CallToolResult::success(vec![
-                    ContentBlock::image(
-                        BASE64_STANDARD.encode(shot.jpeg().map_err(failed)?),
-                        "image/jpeg",
-                    ),
-                    ContentBlock::text(format!(
-                        "{summary}\n{}",
-                        capturing::capture_description(shot, notes, remembered)
-                    )),
-                ]),
-                facts,
-            ))
+        let report = |wait: capturing::ChangeWait, reading_after_wait: &input_gate::Reading| {
+            self.camera
+                .answer_to_change(&capturing::LiveTools, wait, |area| {
+                    reading_after_wait.why_nothing_changed(area)
+                })
+                .map(as_result)
+                .map_err(failed)
         };
         input_gate::Gate::live().wait(waiting, report).await
     }
@@ -1787,24 +1451,18 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ConfirmationCode>,
     ) -> Result<String, ErrorData> {
-        let change = self
-            .pending_changes
-            .take(&request.confirmation)
-            .map_err(failed)?;
         let keep_backup = request
             .backup
-            .unwrap_or_else(approval::keep_backup_unless_told_otherwise);
-        if request.allow_rest_of_session == Some(true) {
-            self.pending_changes.allow_rest_of_session(keep_backup);
-        }
-        config_edit::commit(
-            &change,
-            config_edit::BackupPolicy {
-                keep_backup,
-                keep_newest: self.keep_backups,
-            },
-        )
-        .map_err(failed)
+            .unwrap_or_else(config_change::keep_backup_unless_told_otherwise);
+        let consent = approval::Consent {
+            terms: config_change::KeepBackup(keep_backup),
+            allow_rest_of_session: request.allow_rest_of_session == Some(true),
+        };
+        self.config_approvals
+            .confirm(&request.confirmation, consent, |change, keep_backup| {
+                config_change::write(change, keep_backup, self.keep_backups)
+            })
+            .map_err(failed)
     }
 
     #[tool(
@@ -1971,7 +1629,7 @@ enum Command {
     },
     /// Register this server with an AI coding harness, or print the config to paste
     Install {
-        harness: register::Harness,
+        harness: harness::Harness,
         /// Restrict the registered server to this profile (default: no restriction)
         #[arg(long, value_enum)]
         profile: Option<Profile>,
@@ -2022,8 +1680,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::UmbrielServer;
-    use crate::profile::TOOL_ACCESS;
-    use crate::register::SERVER_SUMMARY;
+    use crate::harness::SERVER_SUMMARY;
+    use crate::tool_policy::TOOL_ACCESS;
     use rmcp::ServerHandler;
 
     #[test]

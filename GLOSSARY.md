@@ -24,6 +24,14 @@ _Avoid_: input action, gesture
 A request to alter the user's Umbriel config, which is checked against Umbriel's schema, prepared, and only written after the user approves it.
 _Avoid_: edit, modification
 
+**Approval**:
+The user's yes to one request, either a config change or starting a program, given in a dialog or by redeeming a one-time confirmation code. It can be extended to later requests of the same kind for the rest of the session.
+_Avoid_: permission, confirmation (for the yes itself)
+
+**Harness**:
+A program that runs an agent and connects it to umbriel-mcp, such as pi, Claude Code or Zed.
+_Avoid_: client (in names), editor, host
+
 **Desktop extent**:
 The smallest rectangle around every enabled output, in logical pixels. It is the area the pointer can reach and a whole-screen capture covers; an output switched off to save power still counts.
 _Avoid_: layout, screen size

@@ -1,6 +1,4 @@
-use crate::config_edit::{
-    PreparedChange, load_user_config, prepare, remove_keeping_comments_above,
-};
+use crate::config_edit::{Planned, remove_keeping_comments_above};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value as Json;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
@@ -364,24 +362,16 @@ pub fn would_disable_every_output(enabled_outputs: &[String], key: &str, value: 
         && enabled_outputs.iter().all(|name| name == output)
 }
 
-fn enabled_output_names(desktop: &crate::desktop::Desktop) -> Result<Vec<String>> {
-    Ok(desktop
-        .enabled_outputs()?
-        .into_iter()
-        .map(|output| output.name.clone())
-        .collect())
-}
-
-fn live_enabled_outputs() -> Result<Vec<String>> {
-    enabled_output_names(&crate::desktop::Desktop::fresh())
-}
-
-fn refuse_disabling_every_output(key: &str, value: &Value) -> Result<()> {
+fn refuse_disabling_every_output(
+    key: &str,
+    value: &Value,
+    enabled_outputs: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<()> {
     let targets_output_switch = key.starts_with("output.") && key.ends_with(".enabled");
     if !targets_output_switch || value.as_bool() != Some(false) {
         return Ok(());
     }
-    let enabled = live_enabled_outputs().map_err(|error| {
+    let enabled = enabled_outputs().map_err(|error| {
         anyhow!(
             "could not check which outputs are enabled ({error:#}), so `{key}` was not \
              changed: disabling an output must not leave you without a screen"
@@ -403,15 +393,23 @@ fn default_text(entry: &Json) -> String {
         .unwrap_or_default()
 }
 
-pub fn prepare_set_option(key: &str, value: &Json) -> Result<Option<PreparedChange>> {
+pub fn checked_value(
+    options: &[Json],
+    key: &str,
+    value: &Json,
+    enabled_outputs: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Value> {
     let key = key.trim();
-    let options = crate::compositor::schema_options()?;
-    let entry = schema_entry(&options, key)?;
-    let value = toml_value(entry, value)?;
-    refuse_disabling_every_output(key, &value)?;
-    let (config_file, original) = load_user_config()?;
+    let value = toml_value(schema_entry(options, key)?, value)?;
+    refuse_disabling_every_output(key, &value, enabled_outputs)?;
+    Ok(value)
+}
+
+pub fn plan_setting(config: &str, options: &[Json], key: &str, value: Value) -> Result<Planned> {
+    let key = key.trim();
+    let entry = schema_entry(options, key)?;
     let rendered = plain_text(&value);
-    let planned = plan_set(&original, key, value)?;
+    let planned = plan_set(config, key, value)?;
     let was = planned
         .previous
         .map(|previous| format!(" (was {previous})"))
@@ -420,28 +418,26 @@ pub fn prepare_set_option(key: &str, value: &Json) -> Result<Option<PreparedChan
         Policy::MayLockYouOut(reason) => Some(reason.to_owned()),
         _ => None,
     };
-    prepare(
-        config_file,
-        original,
-        planned.new_text,
-        format!("Set {key} to {rendered}{was}"),
+    Ok(Planned {
+        new_text: planned.new_text,
+        summary: format!("Set {key} to {rendered}{was}"),
         caution,
-    )
+    })
 }
 
-pub fn prepare_reset_option(key: &str) -> Result<PreparedChange> {
+pub fn plan_default(config: &str, options: &[Json], key: &str) -> Result<Planned> {
     let key = key.trim();
-    let options = crate::compositor::schema_options()?;
-    let entry = schema_entry(&options, key)?;
-    let (config_file, original) = load_user_config()?;
-    let planned = plan_reset(&original, key)?;
-    let summary = format!(
-        "Reset {key} to Umbriel's default{} (was {})",
-        default_text(entry),
-        planned.previous.unwrap_or_default()
-    );
-    prepare(config_file, original, planned.new_text, summary, None)?
-        .ok_or_else(|| anyhow!("`{key}` is already at its default; nothing changed"))
+    let entry = schema_entry(options, key)?;
+    let planned = plan_reset(config, key)?;
+    Ok(Planned {
+        new_text: planned.new_text,
+        summary: format!(
+            "Reset {key} to Umbriel's default{} (was {})",
+            default_text(entry),
+            planned.previous.unwrap_or_default()
+        ),
+        caution: None,
+    })
 }
 
 #[cfg(test)]
@@ -690,7 +686,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            super::enabled_output_names(&desktop).unwrap(),
+            desktop.enabled_output_names().unwrap(),
             ["HDMI-A-1", "DP-1"]
         );
     }

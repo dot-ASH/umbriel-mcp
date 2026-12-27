@@ -303,15 +303,15 @@ fn focus_follows_mouse(config_text: &str) -> Option<bool> {
 }
 
 pub fn focus_follows_mouse_in_user_config() -> Option<bool> {
-    let (_, config_text) = crate::config_edit::load_user_config().ok()?;
+    let config_text = crate::config_edit::load_user_config().ok()?.text;
     focus_follows_mouse(&config_text)
 }
 
-pub fn why_focus_did_not_move(holder: &KeyboardHolder, pointer_was_warped: bool) -> String {
+pub fn why_focus_did_not_move(holder: &KeyboardHolder, the_pointer_may_take_it: bool) -> String {
     if let Some(reason) = holder.why_nothing_else_can_take_it() {
         return format!("{}.", capitalized(reason));
     }
-    if !pointer_was_warped && focus_follows_mouse_in_user_config() == Some(true) {
+    if the_pointer_may_take_it {
         return "Focus follows the mouse on this desktop, so the window under the pointer takes \
                 focus back as soon as the pointer moves; call focus_window with warp_cursor: \
                 true to put the pointer on the window as well."

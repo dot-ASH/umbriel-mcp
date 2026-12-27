@@ -1,10 +1,12 @@
 use crate::actions::CompositorAction;
 use crate::desktop::{Desktop, Window};
+use crate::seat::{self, KeyboardHolder, SessionLock};
 use crate::workspaces::Workspace;
 use std::time::Duration;
 
 const ACTION_WAIT: Duration = Duration::from_secs(1);
 const CLOSING_WAIT: Duration = Duration::from_secs(3);
+const FOCUS_WAIT: Duration = Duration::from_secs(2);
 
 const RECHECK_EVERY: Duration = Duration::from_millis(50);
 
@@ -312,6 +314,8 @@ fn dialog_it_opened<'a>(
 
 pub trait Umbriel {
     fn desktop(&self) -> Desktop;
+    fn session_lock(&self) -> SessionLock;
+    fn focus_follows_mouse(&self) -> bool;
     fn send(&self, sending: Sending) -> anyhow::Result<()>;
     fn now(&self) -> std::time::Instant;
     fn pause_until_changed(&self, longest: Duration);
@@ -327,6 +331,14 @@ pub struct LiveUmbriel;
 impl Umbriel for LiveUmbriel {
     fn desktop(&self) -> Desktop {
         Desktop::fresh()
+    }
+
+    fn session_lock(&self) -> SessionLock {
+        seat::session_lock()
+    }
+
+    fn focus_follows_mouse(&self) -> bool {
+        seat::focus_follows_mouse_in_user_config() == Some(true)
     }
 
     fn send(&self, sending: Sending) -> anyhow::Result<()> {
@@ -388,6 +400,10 @@ impl ResizeEdge {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
+    Focus {
+        window_id: String,
+        warp_pointer: bool,
+    },
     SwitchWorkspace {
         workspace: String,
         output: Option<String>,
@@ -444,6 +460,10 @@ impl Request {
         let chosen_window = read.window.clone().or_else(|| read.argument.clone());
         let moves_the_focused_window = read.window.is_none();
         Some(match read.name.as_str() {
+            "window-focus" | "window-focus-warp" => Request::Focus {
+                window_id: chosen_window?,
+                warp_pointer: read.name.ends_with("-warp"),
+            },
             "workspace-switch" => Request::SwitchWorkspace {
                 workspace: workspace()?,
                 output: read.output.clone(),
@@ -481,6 +501,13 @@ impl Request {
 
     fn action_name(&self) -> &'static str {
         match self {
+            Request::Focus {
+                warp_pointer: false,
+                ..
+            } => "window-focus",
+            Request::Focus {
+                warp_pointer: true, ..
+            } => "window-focus-warp",
             Request::SwitchWorkspace { .. } => "workspace-switch",
             Request::MoveWindow {
                 silently: false, ..
@@ -506,7 +533,8 @@ impl Request {
             Request::Resize { .. } => "nothing was resized",
             Request::Close { .. } => "nothing was closed",
             Request::Kill { .. } => "nothing was killed",
-            Request::SwitchWorkspace { .. }
+            Request::Focus { .. }
+            | Request::SwitchWorkspace { .. }
             | Request::SetLayout { .. }
             | Request::ToggleOverview => "nothing was sent",
         }
@@ -518,9 +546,18 @@ enum Plan {
         action: CompositorAction,
         expectation: Expectation,
     },
+    Focusing {
+        action: CompositorAction,
+        focus: WantedFocus,
+    },
     Unverifiable {
         action: CompositorAction,
     },
+}
+
+struct WantedFocus {
+    window_id: String,
+    warp_pointer: bool,
 }
 
 enum Unplanned {
@@ -598,6 +635,19 @@ fn moved_to(
 
 fn plan(request: &Request, desktop: &Desktop) -> Result<Plan, Unplanned> {
     match request {
+        Request::Focus {
+            window_id,
+            warp_pointer,
+        } => {
+            let window_id = window_id.trim();
+            Ok(Plan::Focusing {
+                action: CompositorAction::on_window(request.action_name(), Some(window_id)),
+                focus: WantedFocus {
+                    window_id: window_id.to_owned(),
+                    warp_pointer: *warp_pointer,
+                },
+            })
+        }
         Request::SwitchWorkspace { workspace, output } => {
             let workspace = resolved(desktop, workspace, output)?;
             Ok(Plan::Checked {
@@ -701,6 +751,46 @@ fn checked_answer(umbriel: &impl Umbriel, expectation: &Expectation) -> Result<S
     }
 }
 
+fn focus_answer(
+    umbriel: &impl Umbriel,
+    before: &Desktop,
+    wanted: &WantedFocus,
+    sending: Sending,
+) -> Result<String, String> {
+    let window_id = &wanted.window_id;
+    let holder_before = seat::keyboard_holder_on(before, umbriel.session_lock());
+    if let Some(reason) = holder_before.why_nothing_else_can_take_it()
+        && holder_before != KeyboardHolder::Nobody
+    {
+        return Err(format!(
+            "did not focus window {window_id}: {reason} ({}).",
+            holder_before.who_holds_it()
+        ));
+    }
+    send_or_explain(umbriel, sending)?;
+    let is_the_holder = |desktop: &Desktop, lock: SessionLock| {
+        seat::keyboard_holder_on(desktop, lock).window_id() == Some(window_id.as_str())
+    };
+    let desktop = desktop_once_settled(umbriel, FOCUS_WAIT, |desktop| {
+        is_the_holder(desktop, SessionLock::Unlocked)
+    });
+    let lock = umbriel.session_lock();
+    if is_the_holder(&desktop, lock) {
+        return Ok(format!("ok: {window_id} now has keyboard focus"));
+    }
+    let holder = seat::keyboard_holder_on(&desktop, lock);
+    Err(format!(
+        "window {window_id} did not receive keyboard focus within {} seconds ({}). {} Typing now \
+         would not reach {window_id}.",
+        FOCUS_WAIT.as_secs(),
+        holder.who_holds_it(),
+        seat::why_focus_did_not_move(
+            &holder,
+            !wanted.warp_pointer && umbriel.focus_follows_mouse()
+        )
+    ))
+}
+
 pub fn perform(umbriel: &impl Umbriel, request: Request) -> Result<String, String> {
     let desktop = umbriel.desktop();
     match plan(&request, &desktop) {
@@ -713,6 +803,9 @@ pub fn perform(umbriel: &impl Umbriel, request: Request) -> Result<String, Strin
             | Unplanned::WorkspacesUnreadable(reason)
             | Unplanned::NoSuchWorkspace(reason),
         ) => Err(reason),
+        Ok(Plan::Focusing { action, focus }) => {
+            focus_answer(umbriel, &desktop, &focus, Sending::Typed(&action))
+        }
         Ok(Plan::Unverifiable { action }) => {
             send_or_explain(umbriel, Sending::Typed(&action))?;
             Ok(format!(
@@ -740,6 +833,9 @@ pub fn perform_raw(umbriel: &impl Umbriel, action: &str) -> Result<String, Strin
     match planned {
         Some(Err(Unplanned::NoSuchWorkspace(reason))) => Err(format!("{reason}; nothing was sent")),
         Some(Err(Unplanned::WorkspacesUnreadable(reason))) => Err(reason),
+        Some(Ok(Plan::Focusing { focus, .. })) => {
+            focus_answer(umbriel, &desktop, &focus, Sending::AsWritten(action))
+        }
         Some(Ok(Plan::Checked { expectation, .. })) => {
             send_or_explain(umbriel, Sending::AsWritten(action))?;
             checked_answer(umbriel, &expectation)
@@ -805,6 +901,7 @@ mod tests {
     mod through_the_interface {
         use super::super::{Request, ResizeEdge, Sending, Umbriel, perform, perform_raw};
         use crate::desktop::Desktop;
+        use crate::seat::SessionLock;
         use serde_json::{Value, json};
         use std::cell::{Cell, RefCell};
         use std::collections::VecDeque;
@@ -818,6 +915,8 @@ mod tests {
             sent: RefCell<Vec<String>>,
             started: Instant,
             elapsed: Cell<Duration>,
+            locks: RefCell<VecDeque<SessionLock>>,
+            focus_follows_mouse: bool,
         }
 
         impl ScriptedUmbriel {
@@ -828,6 +927,15 @@ mod tests {
                     sent: RefCell::new(Vec::new()),
                     started: Instant::now(),
                     elapsed: Cell::new(Duration::ZERO),
+                    locks: RefCell::default(),
+                    focus_follows_mouse: false,
+                }
+            }
+
+            fn with_locks(self, locks: &[SessionLock]) -> ScriptedUmbriel {
+                ScriptedUmbriel {
+                    locks: RefCell::new(locks.iter().copied().collect()),
+                    ..self
                 }
             }
 
@@ -842,6 +950,17 @@ mod tests {
                     *self.current.borrow_mut() = next;
                 }
                 Desktop::from_listings(&self.current.borrow())
+            }
+
+            fn session_lock(&self) -> SessionLock {
+                self.locks
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or(SessionLock::Unlocked)
+            }
+
+            fn focus_follows_mouse(&self) -> bool {
+                self.focus_follows_mouse
             }
 
             fn send(&self, sending: Sending) -> anyhow::Result<()> {
@@ -897,6 +1016,105 @@ mod tests {
                 output: None,
                 silently: false,
             }
+        }
+
+        fn focused_on(id: &str) -> Listings {
+            vec![
+                (
+                    "windows",
+                    json!([
+                        {"id": "a", "app_id": "kitty", "title": "shell"},
+                        {"id": "b", "app_id": "zen", "title": "Zen"}
+                    ]),
+                ),
+                ("layers", json!([])),
+                ("focused-window", json!({"id": id, "active": true})),
+            ]
+        }
+
+        fn focus_b(warp_pointer: bool) -> Request {
+            Request::Focus {
+                window_id: " b ".to_owned(),
+                warp_pointer,
+            }
+        }
+
+        #[test]
+        fn focus_that_arrives_late_is_confirmed_the_same_way_from_both_entry_points() {
+            let late = || {
+                ScriptedUmbriel::replaying(vec![
+                    focused_on("a"),
+                    focused_on("a"),
+                    focused_on("a"),
+                    focused_on("b"),
+                ])
+            };
+            let (dedicated, raw) = (late(), late());
+            let confirmed = Ok("ok: b now has keyboard focus".to_owned());
+
+            assert_eq!(perform(&dedicated, focus_b(true)), confirmed);
+            assert_eq!(perform_raw(&raw, "window-focus-warp b"), confirmed);
+            assert_eq!(dedicated.sent(), ["window-focus-warp b"]);
+            assert_eq!(raw.sent(), ["window-focus-warp b"]);
+        }
+
+        #[test]
+        fn focus_that_never_arrives_is_an_error_naming_who_has_it() {
+            for attempt in [
+                |umbriel: &ScriptedUmbriel| perform(umbriel, focus_b(false)),
+                |umbriel: &ScriptedUmbriel| perform_raw(umbriel, "window-focus b"),
+            ] {
+                let umbriel = ScriptedUmbriel::replaying(vec![focused_on("a")]);
+
+                let refusal = attempt(&umbriel).unwrap_err();
+
+                assert!(
+                    refusal.starts_with(
+                        "window b did not receive keyboard focus within 2 seconds (window a"
+                    ),
+                    "{refusal}"
+                );
+                assert!(refusal.contains("menu, dialog or panel"), "{refusal}");
+                assert!(umbriel.elapsed.get() >= Duration::from_secs(2));
+            }
+        }
+
+        #[test]
+        fn only_an_unwarped_focus_is_blamed_on_focus_following_the_mouse() {
+            let refusal = |warp_pointer| {
+                let umbriel = ScriptedUmbriel {
+                    focus_follows_mouse: true,
+                    ..ScriptedUmbriel::replaying(vec![focused_on("a")])
+                };
+                perform(&umbriel, focus_b(warp_pointer)).unwrap_err()
+            };
+
+            assert!(refusal(false).contains("warp_cursor: true"));
+            assert!(!refusal(true).contains("warp_cursor: true"));
+        }
+
+        #[test]
+        fn focus_is_not_sent_while_the_session_is_locked() {
+            let umbriel = ScriptedUmbriel::replaying(vec![focused_on("a")])
+                .with_locks(&[SessionLock::Locked]);
+
+            let refusal = perform(&umbriel, focus_b(false)).unwrap_err();
+
+            assert!(
+                refusal.starts_with("did not focus window b: the session is locked"),
+                "{refusal}"
+            );
+            assert!(umbriel.sent().is_empty());
+        }
+
+        #[test]
+        fn focus_on_a_session_that_locks_meanwhile_is_not_reported_as_done() {
+            let umbriel = ScriptedUmbriel::replaying(vec![focused_on("a"), focused_on("b")])
+                .with_locks(&[SessionLock::Unlocked, SessionLock::Locked]);
+
+            let refusal = perform(&umbriel, focus_b(false)).unwrap_err();
+
+            assert!(refusal.contains("the lock screen has it"), "{refusal}");
         }
 
         #[test]
@@ -1180,6 +1398,13 @@ mod tests {
 
         fn listed_for_both_entry_points(request: &Request) -> &'static str {
             match request {
+                Request::Focus {
+                    warp_pointer: false,
+                    ..
+                } => "window-focus b",
+                Request::Focus {
+                    warp_pointer: true, ..
+                } => "window-focus-warp b",
                 Request::SwitchWorkspace { .. } => "workspace-switch 4 --output DP-1",
                 Request::MoveWindow {
                     silently: false, ..
@@ -1199,6 +1424,14 @@ mod tests {
         #[test]
         fn every_request_a_tool_builds_is_also_what_run_action_reads_from_its_text() {
             let built_by_tools = [
+                Request::Focus {
+                    window_id: "b".to_owned(),
+                    warp_pointer: false,
+                },
+                Request::Focus {
+                    window_id: "b".to_owned(),
+                    warp_pointer: true,
+                },
                 Request::SwitchWorkspace {
                     workspace: "4".to_owned(),
                     output: Some("DP-1".to_owned()),

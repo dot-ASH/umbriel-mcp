@@ -1,4 +1,7 @@
 mod support;
+#[allow(dead_code)]
+#[path = "../src/tool_policy.rs"]
+mod tool_policy;
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -7,6 +10,7 @@ use support::{
     FakeUmbriel, Focus, McpProcess, Protocol, call_and_confirm_launch, error_message, launch_code,
     text_content,
 };
+use tool_policy::{TOOL_ACCESS, WhileLocked};
 
 fn canned_replies() -> HashMap<String, Value> {
     HashMap::from([
@@ -3789,80 +3793,34 @@ fn with_an_exclusive_launcher(mut replies: HashMap<String, Value>) -> HashMap<St
     replies
 }
 
-const TOOLS_ALLOWED_WHILE_LOCKED: &[&str] = &[
-    "config_options",
-    "get_active_window",
-    "input_state",
-    "list_actions",
-    "list_layers",
-    "list_outputs",
-    "list_windows",
-    "list_workspaces",
-    "read_config",
-    "stop_recording",
-    "umbriel_info",
-];
-
-const TOOLS_REFUSED_WHILE_LOCKED: &[&str] = &[
-    "add_rule",
-    "apply_config_change",
-    "click_text",
-    "clipboard_read",
-    "clipboard_write",
-    "close_window",
-    "confirm_launch",
-    "find_text_on_screen",
-    "focus_window",
-    "key_press",
-    "kill_window",
-    "launch_app",
-    "mouse_click",
-    "mouse_drag",
-    "mouse_move",
-    "mouse_scroll",
-    "move_window_to_workspace",
-    "remove_keybind",
-    "remove_rule",
-    "replace_rule",
-    "reset_option",
-    "resize_window",
-    "run_action",
-    "screenshot",
-    "screenshot_with_ocr",
-    "set_keybind",
-    "set_option",
-    "set_workspace_layout",
-    "start_recording",
-    "switch_workspace",
-    "toggle_floating",
-    "toggle_fullscreen",
-    "toggle_overview",
-    "type_text",
-    "wait_for_change",
-    "wait_for_text",
-];
+fn tools_with_policy(while_locked: WhileLocked) -> Vec<&'static str> {
+    TOOL_ACCESS
+        .iter()
+        .filter(|policy| policy.while_locked == while_locked)
+        .map(|policy| policy.name)
+        .collect()
+}
 
 #[test]
 fn a_locked_session_refuses_every_tool_that_acts_and_names_the_lock_and_the_tool() {
     let mut replies = canned_replies();
     replies.extend(compositor_state_replies());
     let (fake, mut server, record) = start_on_seat(replies, "echo 'b true'");
-    let mut classified: Vec<String> = TOOLS_REFUSED_WHILE_LOCKED
+    let mut classified: Vec<String> = TOOL_ACCESS
         .iter()
-        .chain(TOOLS_ALLOWED_WHILE_LOCKED.iter())
-        .map(|tool| (*tool).to_owned())
+        .map(|policy| policy.name.to_owned())
         .collect();
     classified.sort();
 
     assert_eq!(
         advertised_tool_names(&mut server),
         classified,
-        "every tool must be classified as refused while locked, or as allowed"
+        "every advertised tool must have a policy"
     );
 
-    for tool in TOOLS_REFUSED_WHILE_LOCKED {
+    for tool in tools_with_policy(WhileLocked::Refused) {
         let message = error_message(&server.call_tool(tool, json!({})));
-        assert!(message.contains(*tool), "{tool} should be named: {message}");
+        assert!(message.contains(tool), "{tool} should be named: {message}");
         assert!(
             message.contains("the session is locked"),
             "{tool}: {message}"
@@ -3876,9 +3834,8 @@ fn a_locked_session_refuses_every_tool_that_acts_and_names_the_lock_and_the_tool
     );
     assert!(!record.exists(), "grim ran while the session was locked");
 
-    for tool in TOOLS_ALLOWED_WHILE_LOCKED
-        .iter()
-        .copied()
+    for tool in tools_with_policy(WhileLocked::Allowed)
+        .into_iter()
         .filter(|tool| *tool != "stop_recording")
     {
         let response = server.call_tool(tool, json!({}));

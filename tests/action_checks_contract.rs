@@ -2,7 +2,7 @@ mod support;
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use support::{EventStream, FakeUmbriel, McpProcess, error_message};
+use support::{EventStream, FakeUmbriel, McpProcess, error_message, is_tool_error, text_content};
 
 fn window(workspace: &str, floating: bool) -> Value {
     json!({"id": "a", "app_id": "kitty", "title": "shell", "output": "DP-1", "workspace": workspace,
@@ -118,4 +118,82 @@ fn an_action_is_checked_against_umbriel_itself_when_the_event_stream_has_gone_qu
     let text = server.call_text("move_window_to_workspace", json!({"workspace": "4"}));
 
     assert!(text.starts_with("moved:"), "{text}");
+}
+
+fn answer_and_action_name(tool: &str, arguments: Value) -> (String, Vec<String>) {
+    let fake = desktop();
+    let mut server = McpProcess::start(&fake.path);
+    let response = server.call_tool(tool, arguments);
+    let answer = if is_tool_error(&response) {
+        error_message(&response)
+    } else {
+        text_content(&response)
+    };
+    let names = sent_actions(&fake)
+        .iter()
+        .map(|action| {
+            action
+                .split([':', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    (answer, names)
+}
+
+#[test]
+fn a_dedicated_tool_and_run_action_check_the_same_action_and_give_the_same_answer() {
+    let pairs = [
+        (
+            "switch_workspace",
+            json!({"workspace": "4"}),
+            "workspace-switch 4",
+        ),
+        (
+            "move_window_to_workspace",
+            json!({"workspace": "4"}),
+            "window-move-to-workspace 4",
+        ),
+        ("focus_window", json!({"window_id": "a"}), "window-focus a"),
+        (
+            "focus_window",
+            json!({"window_id": "a", "warp_cursor": true}),
+            "window-focus-warp a",
+        ),
+        ("toggle_floating", json!({}), "window-toggle-floating"),
+        ("toggle_fullscreen", json!({}), "window-toggle-fullscreen"),
+        (
+            "resize_window",
+            json!({"edge": "right", "delta": 0.1}),
+            "window-modify-width-right 0.1",
+        ),
+        (
+            "set_workspace_layout",
+            json!({"mode": "master"}),
+            "workspace-set-layout master",
+        ),
+        ("close_window", json!({}), "window-close"),
+        ("kill_window", json!({}), "window-kill"),
+    ];
+
+    std::thread::scope(|scope| {
+        for (tool, arguments, action) in pairs {
+            scope.spawn(move || {
+                let dedicated = answer_and_action_name(tool, arguments);
+                let raw = answer_and_action_name("run_action", json!({"action": action}));
+                assert_eq!(dedicated, raw, "{tool} and run_action {action}");
+                assert_eq!(dedicated.1.len(), 1, "{tool} sent {:?}", dedicated.1);
+            });
+        }
+    });
+}
+
+#[test]
+fn toggle_overview_and_run_action_send_the_same_action() {
+    let (_, dedicated) = answer_and_action_name("toggle_overview", json!({}));
+    let (_, raw) = answer_and_action_name("run_action", json!({"action": "overview-toggle"}));
+
+    assert_eq!(dedicated, ["overview-toggle"]);
+    assert_eq!(raw, dedicated);
 }

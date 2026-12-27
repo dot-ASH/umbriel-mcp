@@ -43,7 +43,7 @@ step 5 fills in the new ones.
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
-cargo publish --dry-run --allow-dirty
+cargo publish --dry-run --allow-dirty --target-dir target/publish
 mcp-publisher validate server.json
 ```
 
@@ -70,11 +70,13 @@ GitHub Release shows three files: both `umbriel-mcp-vX.Y.Z-<arch>-linux.tar.gz` 
 ## 4. Publish the crate and the registry entry
 
 ```sh
-cargo publish
+cargo publish --target-dir target/publish
 mcp-publisher login github
 mcp-publisher publish
 ```
 
+- Keep `--target-dir target/publish` on both publish commands. Without it, cargo's check build
+  shares `target/debug` with the tests, which can then run the published code instead of yours.
 - The crate must be on crates.io before `mcp-publisher publish`; the registry verifies it.
 - The registry login token expires within minutes. Run `login` immediately before `publish`;
   a `401 ... token is expired` error just means log in again.

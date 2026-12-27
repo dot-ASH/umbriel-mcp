@@ -330,6 +330,14 @@ impl Desktop {
             .collect())
     }
 
+    pub fn enabled_output_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .enabled_outputs()?
+            .into_iter()
+            .map(|output| output.name.clone())
+            .collect())
+    }
+
     pub fn extent(&self) -> Result<Rect> {
         bounding_box(
             self.enabled_outputs()?

@@ -1,44 +1,110 @@
-use crate::capture_target::{
-    CaptureTarget, Choice, DEFAULT_RECORDING_SECONDS, Purpose, RECORDING_LENGTHS, human_duration,
-    parse_choice,
-};
-use crate::config_edit::{BackupPolicy, PreparedChange, commit};
 use anyhow::{Result, anyhow};
-use rmcp::model::{ElicitRequestParams, ElicitationAction, ElicitationSchema, EnumSchema};
-use rmcp::service::{ElicitationError, ElicitationMode, ServiceError};
-use rmcp::{Peer, RoleServer, schemars};
-use serde::Deserialize;
+use rmcp::service::{ElicitationError, ElicitationMode, ElicitationSafe, ServiceError};
+use rmcp::{Peer, RoleServer};
+use serde::de::DeserializeOwned;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APPROVAL_WINDOW: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct WriteApproval {
-    /// Write this change to your Umbriel config
-    pub apply: bool,
-    /// Keep a backup of the previous config next to it (backups accumulate in the config folder)
-    #[serde(default = "keep_backup_unless_told_otherwise")]
-    pub backup: bool,
-    /// Also apply further config changes in this session without asking (changes with a caution,
-    /// or that start programs, still ask)
-    #[serde(default)]
+pub fn approval_window_in_minutes() -> u64 {
+    APPROVAL_WINDOW.as_secs() / 60
+}
+
+pub trait ApprovalForm: ElicitationSafe + DeserializeOwned + Send {}
+
+impl<Form: ElicitationSafe + DeserializeOwned + Send> ApprovalForm for Form {}
+
+pub struct Consent<Terms> {
+    pub terms: Terms,
     pub allow_rest_of_session: bool,
 }
 
-pub fn keep_backup_unless_told_otherwise() -> bool {
-    true
+pub struct Wording {
+    pub subject: &'static str,
+    pub already_finished: &'static str,
+    pub nothing_happened: &'static str,
+    pub purpose_of_asking: &'static str,
+    pub refused: &'static str,
 }
 
-rmcp::elicit_safe!(WriteApproval);
+pub trait Request: Send + Sync {
+    type Form: ApprovalForm;
+    type Terms: Copy + Send;
+    const WORDING: Wording;
 
-#[derive(Default)]
-pub struct PendingChanges {
-    held: Mutex<HashMap<String, (PreparedChange, Instant)>>,
+    fn question(&self) -> String;
+    fn instructions_for_asking_in_chat(&self, code: &str) -> String;
+    fn consent_in(form: Self::Form) -> Option<Consent<Self::Terms>>;
+    fn not_done_because(&self, reason: &str) -> String;
+    fn done_without_asking(&self, report: String) -> String;
+    fn must_always_be_asked(&self) -> bool {
+        false
+    }
+}
+
+pub enum Reply<Form> {
+    Answered(Form),
+    Refused,
+    Unanswered,
+    NoDialog,
+    Failed(String),
+}
+
+pub trait Dialog: Sync {
+    fn ask<Form: ApprovalForm>(&self, question: String)
+    -> impl Future<Output = Reply<Form>> + Send;
+}
+
+impl Dialog for Peer<RoleServer> {
+    async fn ask<Form: ApprovalForm>(&self, question: String) -> Reply<Form> {
+        if !self
+            .supported_elicitation_modes()
+            .contains(&ElicitationMode::Form)
+        {
+            return Reply::NoDialog;
+        }
+        match self
+            .elicit_with_timeout::<Form>(question, Some(APPROVAL_WINDOW))
+            .await
+        {
+            Ok(Some(form)) => Reply::Answered(form),
+            Ok(None)
+            | Err(ElicitationError::UserDeclined)
+            | Err(ElicitationError::UserCancelled)
+            | Err(ElicitationError::NoContent) => Reply::Refused,
+            Err(ElicitationError::Service(ServiceError::Timeout { .. })) => Reply::Unanswered,
+            Err(ElicitationError::CapabilityNotSupported) => Reply::NoDialog,
+            Err(error) => Reply::Failed(error.to_string()),
+        }
+    }
+}
+
+struct Held<Requested> {
+    request: Requested,
+    since: Instant,
+}
+
+pub struct Approvals<Requested: Request> {
+    held: Mutex<HashMap<String, Held<Requested>>>,
     issued: AtomicU64,
-    session_backup_choice: Mutex<Option<bool>>,
+    allowed_for_session: Mutex<Option<Requested::Terms>>,
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl<Requested: Request> Default for Approvals<Requested> {
+    fn default() -> Self {
+        Self::timed_by(Instant::now)
+    }
+}
+
+fn locked<Guarded>(mutex: &Mutex<Guarded>) -> MutexGuard<'_, Guarded> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn one_time_code(issued: &AtomicU64) -> String {
@@ -51,383 +117,338 @@ fn one_time_code(issued: &AtomicU64) -> String {
     format!("{:012x}", mixed & 0xffff_ffff_ffff)
 }
 
-impl PendingChanges {
-    pub fn allow_rest_of_session(&self, keep_backup: bool) {
-        *self
-            .session_backup_choice
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(keep_backup);
-    }
-
-    fn session_backup_choice(&self) -> Option<bool> {
-        *self
-            .session_backup_choice
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn hold(&self, change: PreparedChange) -> String {
-        let code = one_time_code(&self.issued);
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.retain(|_, (_, held_at)| held_at.elapsed() < APPROVAL_WINDOW);
-        held.insert(code.clone(), (change, Instant::now()));
-        code
-    }
-
-    pub fn take(&self, code: &str) -> Result<PreparedChange> {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (change, held_at) = held.remove(code.trim()).ok_or_else(|| {
-            anyhow!(
-                "no change is waiting for confirmation code {code}; it was already applied, has \
-                 expired, or was never issued. Nothing was written."
-            )
-        })?;
-        if held_at.elapsed() >= APPROVAL_WINDOW {
-            return Err(anyhow!(
-                "confirmation code {code} expired after {} minutes; nothing was written. Make the \
-                 request again.",
-                APPROVAL_WINDOW.as_secs() / 60
-            ));
+impl<Requested: Request> Approvals<Requested> {
+    fn timed_by(now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self {
+            held: Mutex::default(),
+            issued: AtomicU64::default(),
+            allowed_for_session: Mutex::new(None),
+            now: Box::new(now),
         }
-        Ok(change)
     }
-}
 
-fn hold_for_confirmation(pending: &PendingChanges, change: PreparedChange) -> String {
-    let preview = change.preview();
-    let code = pending.hold(change);
-    format!(
-        "Nothing has been written yet. This client cannot ask the user directly, so ask them now: \
-         show them exactly this change, ask whether to apply it and whether they want a backup of \
-         the previous config kept (backups accumulate next to the config), and wait for an \
-         explicit answer.\n\n{preview}\n\nOnly after the user approves, call \
-         apply_config_change with confirmation \"{code}\" and backup set to their answer. If, \
-         and only if, the user explicitly says to stop asking for the rest of this session, also \
-         pass allow_rest_of_session: true; never set it on your own. The code works once and \
-         expires in {} minutes. If they decline, do nothing.",
-        APPROVAL_WINDOW.as_secs() / 60
-    )
-}
-
-pub async fn ask_then_commit(
-    peer: &Peer<RoleServer>,
-    pending: &PendingChanges,
-    change: PreparedChange,
-    keep_newest: usize,
-) -> Result<String> {
-    if let Some(keep_backup) = pending.session_backup_choice()
-        && change.reason_to_ask_anyway().is_none()
-    {
-        let report = commit(
-            &change,
-            BackupPolicy {
-                keep_backup,
-                keep_newest,
+    pub async fn ask_then_finish(
+        &self,
+        dialog: &impl Dialog,
+        request: Requested,
+        finish: impl FnOnce(&Requested, Requested::Terms) -> Result<String> + Send,
+    ) -> Result<String> {
+        let allowed_for_session = *locked(&self.allowed_for_session);
+        if let Some(terms) = allowed_for_session
+            && !request.must_always_be_asked()
+        {
+            let report = finish(&request, terms)?;
+            return Ok(request.done_without_asking(report));
+        }
+        let wording = Requested::WORDING;
+        match dialog.ask::<Requested::Form>(request.question()).await {
+            Reply::Answered(form) => match Requested::consent_in(form) {
+                Some(consent) => self.finish_with_consent(&request, consent, finish),
+                None => Err(anyhow!(request.not_done_because(wording.refused))),
             },
-        )?;
-        return Ok(format!(
-            "Applied without asking, because the user allowed config changes for the rest of this \
-             session. Tell them what changed.\n{report}"
-        ));
-    }
-    if !peer
-        .supported_elicitation_modes()
-        .contains(&ElicitationMode::Form)
-    {
-        return Ok(hold_for_confirmation(pending, change));
-    }
-    let question = format!(
-        "umbriel-mcp wants to change your Umbriel config.\n\n{}\n\nApply this change? You can \
-         also choose whether to keep a backup of the previous config, and whether to stop \
-         asking for further changes in this session.",
-        change.preview()
-    );
-    let not_written =
-        |reason: &str| format!("{reason}, so nothing was written.\n{}", change.preview());
-    match peer
-        .elicit_with_timeout::<WriteApproval>(question, Some(APPROVAL_WINDOW))
-        .await
-    {
-        Ok(Some(WriteApproval {
-            apply: true,
-            backup,
-            allow_rest_of_session,
-        })) => {
-            if allow_rest_of_session {
-                pending.allow_rest_of_session(backup);
-            }
-            commit(
-                &change,
-                BackupPolicy {
-                    keep_backup: backup,
-                    keep_newest,
-                },
-            )
-        }
-        Ok(_)
-        | Err(ElicitationError::UserDeclined)
-        | Err(ElicitationError::UserCancelled)
-        | Err(ElicitationError::NoContent) => {
-            Err(anyhow!(not_written("The user did not approve the change")))
-        }
-        Err(ElicitationError::Service(ServiceError::Timeout { .. })) => {
-            Err(anyhow!(not_written(&format!(
+            Reply::Refused => Err(anyhow!(request.not_done_because(wording.refused))),
+            Reply::Unanswered => Err(anyhow!(request.not_done_because(&format!(
                 "The user did not answer within {} minutes",
-                APPROVAL_WINDOW.as_secs() / 60
-            ))))
-        }
-        Err(ElicitationError::CapabilityNotSupported) => Ok(hold_for_confirmation(pending, change)),
-        Err(error) => Err(anyhow!(
-            "could not ask the user to approve the change ({error}); nothing was written"
-        )),
-    }
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct LaunchApproval {
-    /// Start this program
-    pub start: bool,
-    /// Also start further programs in this session without asking
-    #[serde(default)]
-    pub allow_rest_of_session: bool,
-}
-
-rmcp::elicit_safe!(LaunchApproval);
-
-#[derive(Clone, Debug)]
-pub enum Launch {
-    App(String),
-    Action(String),
-}
-
-impl Launch {
-    pub fn program(&self) -> &str {
-        match self {
-            Launch::App(command) => command.trim(),
-            Launch::Action(action) => action.trim(),
+                approval_window_in_minutes()
+            )))),
+            Reply::NoDialog => Ok(self.hold_for_confirmation(request)),
+            Reply::Failed(error) => Err(anyhow!(
+                "could not ask the user {} ({error}); {}",
+                wording.purpose_of_asking,
+                wording.nothing_happened
+            )),
         }
     }
-}
 
-#[derive(Default)]
-pub struct PendingLaunches {
-    held: Mutex<HashMap<String, (Launch, Instant)>>,
-    issued: AtomicU64,
-    allowed_for_session: std::sync::atomic::AtomicBool,
-}
-
-impl PendingLaunches {
-    pub fn allow_rest_of_session(&self) {
-        self.allowed_for_session.store(true, Ordering::SeqCst);
+    pub fn confirm(
+        &self,
+        code: &str,
+        consent: Consent<Requested::Terms>,
+        finish: impl FnOnce(&Requested, Requested::Terms) -> Result<String>,
+    ) -> Result<String> {
+        let request = self.take(code)?;
+        self.finish_with_consent(&request, consent, finish)
     }
 
-    fn allowed_for_session(&self) -> bool {
-        self.allowed_for_session.load(Ordering::SeqCst)
+    fn finish_with_consent(
+        &self,
+        request: &Requested,
+        consent: Consent<Requested::Terms>,
+        finish: impl FnOnce(&Requested, Requested::Terms) -> Result<String>,
+    ) -> Result<String> {
+        if consent.allow_rest_of_session {
+            *locked(&self.allowed_for_session) = Some(consent.terms);
+        }
+        finish(request, consent.terms)
     }
 
-    fn hold(&self, launch: &Launch) -> String {
+    fn has_expired(&self, held: &Held<Requested>) -> bool {
+        (self.now)().duration_since(held.since) >= APPROVAL_WINDOW
+    }
+
+    fn hold_for_confirmation(&self, request: Requested) -> String {
         let code = one_time_code(&self.issued);
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        held.retain(|_, (_, held_at)| held_at.elapsed() < APPROVAL_WINDOW);
-        held.insert(code.clone(), (launch.clone(), Instant::now()));
-        code
+        let instructions = request.instructions_for_asking_in_chat(&code);
+        let mut held = locked(&self.held);
+        held.retain(|_, held| !self.has_expired(held));
+        held.insert(
+            code,
+            Held {
+                request,
+                since: (self.now)(),
+            },
+        );
+        instructions
     }
 
-    pub fn take(&self, code: &str) -> Result<Launch> {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (launch, held_at) = held.remove(code.trim()).ok_or_else(|| {
+    fn take(&self, code: &str) -> Result<Requested> {
+        let Wording {
+            subject,
+            already_finished,
+            nothing_happened,
+            ..
+        } = Requested::WORDING;
+        let held = locked(&self.held).remove(code.trim()).ok_or_else(|| {
             anyhow!(
-                "no program is waiting for confirmation code {code}; it was already started, has \
-                 expired, or was never issued. Nothing was started."
+                "no {subject} is waiting for confirmation code {code}; it was already \
+                 {already_finished}, has expired, or was never issued. {}.",
+                crate::seat::capitalized(nothing_happened)
             )
         })?;
-        if held_at.elapsed() >= APPROVAL_WINDOW {
+        if self.has_expired(&held) {
             return Err(anyhow!(
-                "confirmation code {code} expired after {} minutes; nothing was started. Make the \
+                "confirmation code {code} expired after {} minutes; {nothing_happened}. Make the \
                  request again.",
-                APPROVAL_WINDOW.as_secs() / 60
+                approval_window_in_minutes()
             ));
         }
-        Ok(launch)
+        Ok(held.request)
     }
 }
 
-pub enum LaunchDecision {
-    Start { asked: bool },
-    HeldForConfirmation(String),
-}
+#[cfg(test)]
+pub mod scripted {
+    use super::{ApprovalForm, Dialog, Reply};
+    use serde_json::Value;
+    use std::sync::Mutex;
 
-pub async fn ask_before_launching(
-    peer: &Peer<RoleServer>,
-    pending: &PendingLaunches,
-    launch: &Launch,
-) -> Result<LaunchDecision> {
-    let program = launch.program();
-    if pending.allowed_for_session() {
-        return Ok(LaunchDecision::Start { asked: false });
+    pub enum Script {
+        Answers(Value),
+        Refuses,
+        NeverAnswers,
+        HasNoDialog,
+        Breaks,
     }
-    let hold = || {
-        let code = pending.hold(launch);
-        LaunchDecision::HeldForConfirmation(format!(
-            "Nothing was started yet. This client cannot ask the user directly, so ask them now \
-             whether to start this program:\n\n  {program}\n\nOnly after they agree, call \
-             confirm_launch with confirmation \"{code}\". If, and only if, the user explicitly \
-             says to stop asking about programs for the rest of this session, also pass \
-             allow_rest_of_session: true; never set it on your own. The code works once and \
-             expires in {} minutes. If they decline, do nothing.",
-            APPROVAL_WINDOW.as_secs() / 60
-        ))
-    };
-    if !peer
-        .supported_elicitation_modes()
-        .contains(&ElicitationMode::Form)
-    {
-        return Ok(hold());
+
+    pub struct ScriptedDialog {
+        pub script: Script,
+        pub questions: Mutex<Vec<String>>,
     }
-    let question = format!(
-        "umbriel-mcp wants to start a program on your desktop:\n\n  {program}\n\nStart it? You \
-         can also allow starting programs for the rest of this session."
-    );
-    let not_started = |reason: &str| Err(anyhow!("{reason}, so {program:?} was not started."));
-    match peer
-        .elicit_with_timeout::<LaunchApproval>(question, Some(APPROVAL_WINDOW))
-        .await
-    {
-        Ok(Some(LaunchApproval {
-            start: true,
-            allow_rest_of_session,
-        })) => {
-            if allow_rest_of_session {
-                pending.allow_rest_of_session();
-            }
-            Ok(LaunchDecision::Start { asked: true })
-        }
-        Ok(_)
-        | Err(ElicitationError::UserDeclined)
-        | Err(ElicitationError::UserCancelled)
-        | Err(ElicitationError::NoContent) => not_started("The user did not allow it"),
-        Err(ElicitationError::Service(ServiceError::Timeout { .. })) => not_started(&format!(
-            "The user did not answer within {} minutes",
-            APPROVAL_WINDOW.as_secs() / 60
-        )),
-        Err(ElicitationError::CapabilityNotSupported) => Ok(hold()),
-        Err(error) => Err(anyhow!(
-            "could not ask the user before starting the program ({error}); nothing was started"
-        )),
-    }
-}
 
-pub const CHOICE_WINDOW: Duration = Duration::from_secs(300);
-
-pub enum CaptureAnswer {
-    Chosen {
-        target: CaptureTarget,
-        seconds: Option<u32>,
-    },
-    NotChosen(String),
-    NoDialog,
-}
-
-fn form_error(error: impl std::fmt::Display) -> anyhow::Error {
-    anyhow!("could not build the capture choices: {error}")
-}
-
-fn length_choices() -> Result<EnumSchema> {
-    let values = RECORDING_LENGTHS.iter().map(u32::to_string).collect();
-    let titles = RECORDING_LENGTHS
-        .iter()
-        .map(|seconds| human_duration(*seconds))
-        .collect();
-    Ok(EnumSchema::builder(values)
-        .enum_titles(titles)
-        .map_err(form_error)?
-        .with_default(DEFAULT_RECORDING_SECONDS.to_string())
-        .map_err(form_error)?
-        .build())
-}
-
-fn choice_form(choices: &[Choice], ask_length: bool) -> Result<ElicitationSchema> {
-    let values = choices.iter().map(|choice| choice.value.clone()).collect();
-    let titles = choices.iter().map(|choice| choice.title.clone()).collect();
-    let target = EnumSchema::builder(values)
-        .enum_titles(titles)
-        .map_err(form_error)?
-        .build();
-    let mut form = ElicitationSchema::builder().required_enum_schema("target", target);
-    if ask_length {
-        form = form.required_enum_schema("duration", length_choices()?);
-    }
-    form.build().map_err(form_error)
-}
-
-pub async fn ask_what_to_capture(
-    peer: &Peer<RoleServer>,
-    purpose: Purpose,
-    choices: &[Choice],
-    ask_length: bool,
-) -> Result<CaptureAnswer> {
-    if !peer
-        .supported_elicitation_modes()
-        .contains(&ElicitationMode::Form)
-    {
-        return Ok(CaptureAnswer::NoDialog);
-    }
-    if choices.is_empty() {
-        return Err(anyhow!("there is nothing on this desktop to capture"));
-    }
-    let message = match purpose {
-        Purpose::Screenshot => "What should the screenshot show?",
-        Purpose::Recording => "What should be recorded?",
-    };
-    let request = ElicitRequestParams::FormElicitationParams {
-        meta: None,
-        message: message.to_owned(),
-        requested_schema: choice_form(choices, ask_length)?,
-    };
-    let nothing = |reason: &str| {
-        Ok(CaptureAnswer::NotChosen(format!(
-            "{reason}, so nothing was captured."
-        )))
-    };
-    match peer
-        .create_elicitation_with_timeout(request, Some(CHOICE_WINDOW))
-        .await
-    {
-        Ok(answer) if answer.action == ElicitationAction::Accept => {
-            let field = |name: &str| {
-                answer
-                    .content
-                    .as_ref()
-                    .and_then(|content| content.get(name))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            };
-            let seconds = field("duration").and_then(|seconds| seconds.parse().ok());
-            match field("target") {
-                Some(value) => Ok(CaptureAnswer::Chosen {
-                    target: parse_choice(&value)?,
-                    seconds,
-                }),
-                None => nothing("The user did not pick anything"),
+    impl ScriptedDialog {
+        pub fn new(script: Script) -> Self {
+            Self {
+                script,
+                questions: Mutex::default(),
             }
         }
-        Ok(_) => nothing("The user did not choose what to capture"),
-        Err(ServiceError::Timeout { .. }) => nothing(&format!(
-            "The user did not answer within {} minutes",
-            CHOICE_WINDOW.as_secs() / 60
-        )),
-        Err(error) => Err(anyhow!("could not ask the user what to capture ({error})")),
+
+        pub fn times_asked(&self) -> usize {
+            self.questions.lock().unwrap().len()
+        }
+    }
+
+    impl Dialog for ScriptedDialog {
+        async fn ask<Form: ApprovalForm>(&self, question: String) -> Reply<Form> {
+            self.questions.lock().unwrap().push(question);
+            match &self.script {
+                Script::Answers(form) => {
+                    Reply::Answered(serde_json::from_value(form.clone()).unwrap())
+                }
+                Script::Refuses => Reply::Refused,
+                Script::NeverAnswers => Reply::Unanswered,
+                Script::HasNoDialog => Reply::NoDialog,
+                Script::Breaks => Reply::Failed("the pipe closed".to_owned()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scripted::{Script, ScriptedDialog};
+    use super::{APPROVAL_WINDOW, Approvals, Consent};
+    use crate::launching::Launch;
+    use anyhow::Result;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn kitty() -> Launch {
+        Launch::App("kitty".to_owned())
+    }
+
+    fn started(launch: &Launch, _: ()) -> Result<String> {
+        Ok(format!("Started {:?}.", launch.program()))
+    }
+
+    fn must_not_start(_: &Launch, _: ()) -> Result<String> {
+        panic!("nothing may start without a yes")
+    }
+
+    fn agreed() -> Consent<()> {
+        Consent {
+            terms: (),
+            allow_rest_of_session: false,
+        }
+    }
+
+    fn code_in(instructions: &str) -> String {
+        instructions
+            .split("confirmation \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_owned()
+    }
+
+    fn approvals_with_clock() -> (Approvals<Launch>, Arc<Mutex<Instant>>) {
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let read = Arc::clone(&clock);
+        (Approvals::timed_by(move || *read.lock().unwrap()), clock)
+    }
+
+    async fn held_code(approvals: &Approvals<Launch>) -> String {
+        let no_dialog = ScriptedDialog::new(Script::HasNoDialog);
+        code_in(
+            &approvals
+                .ask_then_finish(&no_dialog, kitty(), must_not_start)
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_a_yes_in_the_dialog_finishes_the_request() {
+        let approvals = Approvals::<Launch>::default();
+        let yes = ScriptedDialog::new(Script::Answers(json!({"start": true})));
+        assert_eq!(
+            approvals
+                .ask_then_finish(&yes, kitty(), started)
+                .await
+                .unwrap(),
+            "Started \"kitty\"."
+        );
+        for (script, expected) in [
+            (
+                Script::Answers(json!({"start": false, "allow_rest_of_session": true})),
+                "The user did not allow it, so \"kitty\" was not started.",
+            ),
+            (
+                Script::Refuses,
+                "The user did not allow it, so \"kitty\" was not started.",
+            ),
+            (
+                Script::NeverAnswers,
+                "The user did not answer within 10 minutes, so \"kitty\" was not started.",
+            ),
+            (
+                Script::Breaks,
+                "could not ask the user before starting the program (the pipe closed); nothing \
+                 was started",
+            ),
+        ] {
+            let refusal = approvals
+                .ask_then_finish(&ScriptedDialog::new(script), kitty(), must_not_start)
+                .await
+                .unwrap_err();
+            assert_eq!(refusal.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn allowing_the_rest_of_the_session_stops_the_asking() {
+        let approvals = Approvals::<Launch>::default();
+        let yes_to_all = ScriptedDialog::new(Script::Answers(
+            json!({"start": true, "allow_rest_of_session": true}),
+        ));
+
+        approvals
+            .ask_then_finish(&yes_to_all, kitty(), started)
+            .await
+            .unwrap();
+        let second = approvals
+            .ask_then_finish(&yes_to_all, kitty(), started)
+            .await
+            .unwrap();
+
+        assert_eq!(yes_to_all.times_asked(), 1);
+        assert!(second.contains("without asking"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn a_code_finishes_its_request_once() {
+        let approvals = Approvals::<Launch>::default();
+        let code = held_code(&approvals).await;
+
+        assert_eq!(
+            approvals
+                .confirm(&format!(" {code} "), agreed(), started)
+                .unwrap(),
+            "Started \"kitty\"."
+        );
+        let again = approvals
+            .confirm(&code, agreed(), must_not_start)
+            .unwrap_err();
+        assert!(
+            again.to_string().contains("it was already started"),
+            "{again}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_code_works_until_the_window_closes_and_not_after() {
+        let (approvals, clock) = approvals_with_clock();
+        let used_in_time = held_code(&approvals).await;
+        let used_too_late = held_code(&approvals).await;
+
+        *clock.lock().unwrap() += APPROVAL_WINDOW - Duration::from_secs(1);
+        assert!(approvals.confirm(&used_in_time, agreed(), started).is_ok());
+        *clock.lock().unwrap() += Duration::from_secs(1);
+        let late = approvals
+            .confirm(
+                &used_too_late,
+                Consent {
+                    terms: (),
+                    allow_rest_of_session: true,
+                },
+                must_not_start,
+            )
+            .unwrap_err();
+
+        assert!(
+            late.to_string()
+                .contains("expired after 10 minutes; nothing was started"),
+            "{late}"
+        );
+        let refuses = ScriptedDialog::new(Script::Refuses);
+        assert!(
+            approvals
+                .ask_then_finish(&refuses, kitty(), must_not_start)
+                .await
+                .is_err()
+        );
+        assert_eq!(refuses.times_asked(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_requests_are_dropped_when_another_is_held() {
+        let (approvals, clock) = approvals_with_clock();
+        held_code(&approvals).await;
+        *clock.lock().unwrap() += APPROVAL_WINDOW;
+
+        held_code(&approvals).await;
+
+        assert_eq!(approvals.held.lock().unwrap().len(), 1);
     }
 }
