@@ -1,3 +1,4 @@
+use crate::register;
 use crate::update::{PackageManager, package_manager_of};
 use anyhow::{Context, Result, anyhow};
 use jsonc_parser::ParseOptions;
@@ -16,13 +17,16 @@ struct ConfigFile {
     servers_key: &'static str,
 }
 
-fn config_files(home: &Path, config_home: &Path) -> Vec<ConfigFile> {
+fn config_files(home: &Path, config_home: &Path, pi_agent_folders: &[PathBuf]) -> Vec<ConfigFile> {
     let file = |harness, path: PathBuf, servers_key| ConfigFile {
         harness,
         path,
         servers_key,
     };
-    let mut files = vec![file("pi", home.join(".pi/agent/mcp.json"), "mcpServers")];
+    let mut files: Vec<ConfigFile> = pi_agent_folders
+        .iter()
+        .map(|folder| file("pi", folder.join("mcp.json"), "mcpServers"))
+        .collect();
     for name in ["opencode.json", "opencode.jsonc", "config.json"] {
         files.push(file(
             "opencode",
@@ -254,7 +258,8 @@ fn plan(home: &Path, config_home: &Path, keep_binary: bool) -> Result<Plan> {
         by_hand: Vec::new(),
         advice: Vec::new(),
     };
-    for file in config_files(home, config_home) {
+    let pi_agent_folders = register::every_pi_agent_folder();
+    for file in config_files(home, config_home, &pi_agent_folders) {
         let Ok(text) = std::fs::read_to_string(&file.path) else {
             continue;
         };
@@ -273,8 +278,8 @@ fn plan(home: &Path, config_home: &Path, keep_binary: bool) -> Result<Plan> {
     if found_on_path("claude").is_some() && claude_lists_umbriel_mcp() {
         plan.steps.push(Step::Claude);
     }
-    if let Some(folder) = crate::register::pi_extensions_folder() {
-        let dialog = folder.join(crate::register::PI_APPROVAL_EXTENSION_FILE);
+    for folder in &pi_agent_folders {
+        let dialog = register::pi_approval_dialog_in(folder);
         if dialog.is_file() {
             plan.steps.push(Step::RemovePiDialog(dialog));
         }

@@ -70,17 +70,53 @@ fn home_registered_everywhere_by_file() -> PathBuf {
     home
 }
 
-fn uninstall_with(executable: &Path, arguments: &[&str], home: &Path, programs: &Path) -> Output {
-    Command::new(executable)
+fn uninstall_command(
+    executable: &Path,
+    arguments: &[&str],
+    home: &Path,
+    programs: &Path,
+) -> Command {
+    let mut command = Command::new(executable);
+    command
         .arg("uninstall")
         .args(arguments)
         .env("HOME", home)
         .env_remove("PI_CODING_AGENT_DIR")
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", format!("{}:/usr/bin:/bin", programs.display()))
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    command
+}
+
+fn uninstall_with(executable: &Path, arguments: &[&str], home: &Path, programs: &Path) -> Output {
+    uninstall_command(executable, arguments, home, programs)
         .output()
         .expect("run uninstall")
+}
+
+fn uninstall_with_pi_agent_dir(pi_agent_dir: &Path, home: &Path) -> Output {
+    uninstall_command(
+        Path::new(env!("CARGO_BIN_EXE_umbriel-mcp")),
+        &["--yes", "--keep-binary"],
+        home,
+        &scratch_directory("uninstall-programs"),
+    )
+    .env("PI_CODING_AGENT_DIR", pi_agent_dir)
+    .output()
+    .expect("run uninstall")
+}
+
+fn register_pi_in(agent_folder: &Path) {
+    write(&agent_folder.join("mcp.json"), PI_CONFIG);
+    write(
+        &agent_folder.join("extensions/umbriel-approval.ts"),
+        "export default function () {}",
+    );
+}
+
+fn assert_pi_is_unregistered_in(agent_folder: &Path) {
+    assert!(!read(&agent_folder.join("mcp.json")).contains("umbriel"));
+    assert!(!agent_folder.join("extensions/umbriel-approval.ts").exists());
 }
 
 fn uninstall(arguments: &[&str], home: &Path, programs: &Path) -> Output {
@@ -335,4 +371,56 @@ fn the_pi_approval_dialog_is_removed_with_the_registration() {
         "{}",
         stdout(&output)
     );
+}
+
+#[test]
+fn pi_is_unregistered_where_pi_coding_agent_dir_points() {
+    let home = scratch_directory("uninstall-home");
+    let agent_folder = home.join("pi-work");
+    for pi_agent_dir in [agent_folder.as_path(), Path::new("~/pi-work")] {
+        register_pi_in(&agent_folder);
+
+        let output = uninstall_with_pi_agent_dir(pi_agent_dir, &home);
+
+        assert!(output.status.success(), "{}", stdout(&output));
+        assert_pi_is_unregistered_in(&agent_folder);
+    }
+}
+
+#[test]
+fn pi_is_also_unregistered_in_its_default_folder_when_the_variable_points_elsewhere() {
+    let home = scratch_directory("uninstall-home");
+    let agent_folder = home.join("pi-work");
+    let default_folder = home.join(".pi/agent");
+    register_pi_in(&agent_folder);
+    register_pi_in(&default_folder);
+
+    let output = uninstall_with_pi_agent_dir(&agent_folder, &home);
+
+    assert!(output.status.success(), "{}", stdout(&output));
+    assert_pi_is_unregistered_in(&agent_folder);
+    assert_pi_is_unregistered_in(&default_folder);
+}
+
+#[test]
+fn a_variable_naming_the_default_pi_folder_does_not_list_it_twice() {
+    let home = scratch_directory("uninstall-home");
+    let default_folder = home.join(".pi/agent");
+    let link = home.join("linked-pi");
+    std::fs::create_dir_all(&default_folder).unwrap();
+    std::os::unix::fs::symlink(&default_folder, &link).unwrap();
+    for pi_agent_dir in [&default_folder, &link] {
+        register_pi_in(&default_folder);
+
+        let output = uninstall_with_pi_agent_dir(pi_agent_dir, &home);
+
+        let report = stdout(&output);
+        assert!(output.status.success(), "{report}");
+        assert_eq!(
+            report.matches("Removed umbriel from pi").count(),
+            1,
+            "{report}"
+        );
+        assert_pi_is_unregistered_in(&default_folder);
+    }
 }

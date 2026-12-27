@@ -16,6 +16,11 @@
 - Another tool call can no longer move the pointer between a click's or scroll's move and its
   button press or wheel turn.
 - `click_text` clicks nothing when the session locks while the screen is being read.
+- `umbriel-mcp uninstall` removes pi's server entry from the folder `PI_CODING_AGENT_DIR` names,
+  as well as from `~/.pi/agent`. Previously it only looked in `~/.pi/agent`, and could say
+  umbriel-mcp was not registered while leaving the entry in place.
+- A `PI_CODING_AGENT_DIR` starting with `~/` means the home folder, as it does in pi, so
+  `umbriel-mcp install pi` puts the approval dialog where pi finds it.
 
 ## 0.5.1 (2026-12-26)
 

@@ -437,3 +437,31 @@ fn a_failed_pi_registration_installs_no_dialog() {
     assert!(!output.status.success());
     assert!(directory_is_empty(&home));
 }
+
+#[test]
+fn a_tilde_in_pi_coding_agent_dir_means_the_home_folder() {
+    let programs = scratch_directory("pi-bin");
+    let home = scratch_directory("pi-home");
+    let working_folder = scratch_directory("pi-working-folder");
+    install_recording_program(&programs, "pi", 0);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_umbriel-mcp"))
+        .args(["install", "pi"])
+        .current_dir(&working_folder)
+        .env("PATH", &programs)
+        .env("HOME", &home)
+        .env("PI_CODING_AGENT_DIR", "~/pi-work")
+        .output()
+        .expect("run install");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        home.join("pi-work/extensions/umbriel-approval.ts")
+            .is_file()
+    );
+    assert!(directory_is_empty(&working_folder));
+}

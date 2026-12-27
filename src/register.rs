@@ -2,6 +2,7 @@ use crate::profile::Profile;
 use anyhow::{Result, anyhow};
 use clap::ValueEnum;
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const SERVER_NAME: &str = "umbriel";
@@ -307,21 +308,60 @@ fn execute(registration: Registration) -> Result<()> {
 }
 
 pub const PI_APPROVAL_EXTENSION: &str = include_str!("../integrations/pi/umbriel-approval.ts");
-pub const PI_APPROVAL_EXTENSION_FILE: &str = "umbriel-approval.ts";
+const PI_APPROVAL_EXTENSION_FILE: &str = "umbriel-approval.ts";
 
-pub fn pi_extensions_folder() -> Option<std::path::PathBuf> {
-    let agent_folder = match std::env::var_os("PI_CODING_AGENT_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => std::path::PathBuf::from(dir),
-        None => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".pi/agent"),
-    };
-    Some(agent_folder.join("extensions"))
+fn home_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn with_home_for_tilde(folder: PathBuf) -> Option<PathBuf> {
+    match folder.strip_prefix("~") {
+        Ok(inside_home) => Some(home_folder()?.join(inside_home)),
+        Err(_) => Some(folder),
+    }
+}
+
+fn default_pi_agent_folder() -> Option<PathBuf> {
+    Some(home_folder()?.join(".pi/agent"))
+}
+
+fn pi_agent_folder() -> Option<PathBuf> {
+    match std::env::var_os("PI_CODING_AGENT_DIR").filter(|folder| !folder.is_empty()) {
+        Some(folder) => with_home_for_tilde(PathBuf::from(folder)),
+        None => default_pi_agent_folder(),
+    }
+}
+
+fn are_the_same_folder(one: &Path, other: &Path) -> bool {
+    one == other
+        || matches!(
+            (std::fs::canonicalize(one), std::fs::canonicalize(other)),
+            (Ok(one), Ok(other)) if one == other
+        )
+}
+
+pub fn every_pi_agent_folder() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = pi_agent_folder().into_iter().collect();
+    if let Some(default) = default_pi_agent_folder()
+        && !folders
+            .iter()
+            .any(|folder| are_the_same_folder(folder, &default))
+    {
+        folders.push(default);
+    }
+    folders
+}
+
+pub fn pi_approval_dialog_in(agent_folder: &Path) -> PathBuf {
+    agent_folder
+        .join("extensions")
+        .join(PI_APPROVAL_EXTENSION_FILE)
 }
 
 fn install_pi_approval_dialog() -> Result<String> {
-    let folder = pi_extensions_folder().ok_or_else(|| {
-        anyhow!("cannot find pi's folder: neither PI_CODING_AGENT_DIR nor HOME is set")
-    })?;
-    let target = folder.join(PI_APPROVAL_EXTENSION_FILE);
+    let agent_folder =
+        pi_agent_folder().ok_or_else(|| anyhow!("cannot find pi's folder: HOME is not set"))?;
+    let target = pi_approval_dialog_in(&agent_folder);
     let existing = std::fs::read_to_string(&target).ok();
     if existing.as_deref() == Some(PI_APPROVAL_EXTENSION) {
         return Ok(format!(
@@ -329,6 +369,7 @@ fn install_pi_approval_dialog() -> Result<String> {
             target.display()
         ));
     }
+    let folder = agent_folder.join("extensions");
     std::fs::create_dir_all(&folder)
         .map_err(|error| anyhow!("cannot create {}: {error}", folder.display()))?;
     let mut kept = String::new();
