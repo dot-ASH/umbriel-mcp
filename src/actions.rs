@@ -238,6 +238,44 @@ pub fn legacy_text_for(text: &str) -> Result<String> {
     Ok(format!("{name}:{argument}"))
 }
 
+fn argument_parts_before_the_window(action_name: &str) -> Option<usize> {
+    match action_name {
+        "window-focus"
+        | "window-focus-warp"
+        | "window-close"
+        | "window-kill"
+        | "window-minimize"
+        | "window-toggle-floating"
+        | "window-toggle-fullscreen"
+        | "screencast-set-window"
+        | "effect-border-reset"
+        | "effect-border-toggle"
+        | "effect-window-reset"
+        | "effect-window-toggle" => Some(0),
+        "effect-border-cycle"
+        | "effect-border-set"
+        | "effect-window-cycle"
+        | "effect-window-set" => Some(1),
+        "window-move-by" => Some(2),
+        "window-move-to" => Some(3),
+        _ => None,
+    }
+}
+
+pub fn window_named_in(action: &str) -> Option<String> {
+    let words = words_for_command_line(action).ok()?;
+    let (name, arguments) = words.split_first()?;
+    if let Some(flag) = arguments.iter().position(|word| word == "--window") {
+        return arguments.get(flag + 1).cloned();
+    }
+    let parts_before = argument_parts_before_the_window(name)?;
+    arguments
+        .first()?
+        .splitn(parts_before + 1, '/')
+        .nth(parts_before)
+        .map(str::to_owned)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ActionWords {
     pub name: String,
@@ -270,10 +308,53 @@ impl ActionWords {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionWords, CompositorAction, action_name, legacy_text_for, split_words,
+        ActionWords, CompositorAction, action_name, legacy_text_for, split_words, window_named_in,
         words_for_command_line,
     };
     use serde_json::json;
+
+    #[test]
+    fn the_window_an_action_names_is_found_wherever_the_action_puts_it() {
+        for action in [
+            "window-focus:a",
+            "window-focus-warp a",
+            "window-close:a",
+            "window-kill:a",
+            "window-minimize:a",
+            "window-toggle-floating a",
+            "screencast-set-window:a",
+            "effect-border-reset:a",
+            "effect-window-toggle:a",
+            "effect-border-set:glow/a",
+            "effect-window-cycle:/a",
+            "window-move-by:-200/0/a",
+            "window-move-to:top_left/10/20/a",
+            "window-move-to-workspace 4 --window a",
+            "window-modify-width-left -0.1 --window a",
+            "window-move-by 200 0 --window a",
+        ] {
+            assert_eq!(window_named_in(action).as_deref(), Some("a"), "{action}");
+        }
+    }
+
+    #[test]
+    fn an_action_on_the_focused_window_or_on_something_else_names_no_window() {
+        for action in [
+            "window-close",
+            "window-close --window",
+            "window-move-by:200/0",
+            "window-move-to:top_left/10/20",
+            "effect-border-set:glow",
+            "window-modify-width-left:-0.1",
+            "workspace-switch:4/DP-1",
+            "window-move-to-workspace:4/DP-1",
+            "window-move-to-scratchpad:notes",
+            "spawn kitty --window a",
+            "",
+        ] {
+            assert_eq!(window_named_in(action), None, "{action}");
+        }
+    }
 
     #[test]
     fn workspace_actions_send_positions_as_numbers_and_names_as_text() {

@@ -59,6 +59,13 @@ impl CapturedArea {
         }
     }
 
+    pub fn window_id(&self) -> Option<&str> {
+        match &self.covered {
+            Covered::Window { window_id, .. } => Some(window_id),
+            Covered::Outputs(_) => None,
+        }
+    }
+
     pub fn screen_point(&self, image_x: i32, image_y: i32) -> Result<(i64, i64), String> {
         let inside = |value: i32, limit: u32| value >= 0 && (value as u32) < limit;
         if !inside(image_x, self.image_width) || !inside(image_y, self.image_height) {

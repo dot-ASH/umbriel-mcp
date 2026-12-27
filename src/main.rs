@@ -30,6 +30,7 @@ mod seat;
 mod setting;
 mod text_search;
 mod tool_policy;
+mod turns;
 mod uninstall;
 mod update;
 mod wayland_display;
@@ -48,6 +49,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
 };
 use rmcp::service::RequestContext;
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::stdio;
 use rmcp::{Peer, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
@@ -602,6 +604,29 @@ impl UmbrielServer {
             camera: Arc::default(),
             launch_approvals: Arc::default(),
         }
+    }
+
+    fn window_named_by(&self, call: &CallToolRequestParams) -> Option<String> {
+        let argument = |name: &str| call.arguments.as_ref()?.get(name)?.as_str();
+        if let Some(window_id) = argument("window_id") {
+            return Some(window_id.to_owned());
+        }
+        if let Some(handle) = argument("capture") {
+            let captured = self.camera.handles().recall(handle).ok()?;
+            return captured.window_id().map(str::to_owned);
+        }
+        if call.name == "run_action" {
+            return actions::window_named_in(argument("action")?);
+        }
+        None
+    }
+
+    fn turn_wanted_by(&self, call: &CallToolRequestParams) -> Option<turns::WantedTurn> {
+        let later_calls = match call.name.as_ref() {
+            "wait_for_text" | "wait_for_change" => turns::LaterCalls::MayStartBeforeItEnds,
+            _ => turns::LaterCalls::WaitForThisCall,
+        };
+        turns::WantedTurn::at(&self.window_named_by(call)?, later_calls)
     }
 
     fn perform_input(&self, input: input::Input) -> Result<String, ErrorData> {
@@ -1567,7 +1592,7 @@ impl UmbrielServer {
 
 #[tool_handler(
     name = "umbriel-mcp",
-    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come from Umbriel's IPC socket and its event stream. Actions check their effect and say what changed; a result marked as an error means nothing changed or the action was refused, and says what is true instead. Use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus. To click something you saw in a screenshot, pass the capture handle it returned with x, y in the image's own pixels; every other coordinate is in logical screen pixels. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
+    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come from Umbriel's IPC socket and its event stream. Actions check their effect and say what changed; a result marked as an error means nothing changed or the action was refused, and says what is true instead. Use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus. Calls that name the same window, by window_id or by a capture of it, run one at a time in the order you send them; calls that name no window can overtake each other, so send those one by one when the order matters. To click something you saw in a screenshot, pass the capture handle it returned with x, y in the image's own pixels; every other coordinate is in logical screen pixels. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
 )]
 impl ServerHandler for UmbrielServer {
     async fn call_tool(
@@ -1584,6 +1609,22 @@ impl ServerHandler for UmbrielServer {
         }
         if let Err(reason) = self.profile.permit_tool(&request.name) {
             return Ok(marked_as_error(refused(reason)));
+        }
+        let mut turn = context
+            .extensions
+            .get::<turns::TurnTakenOnArrival>()
+            .and_then(turns::TurnTakenOnArrival::claim);
+        if let Some(turn) = &mut turn {
+            tokio::select! {
+                biased;
+                () = turn.comes() => {}
+                () = context.ct.cancelled() => {
+                    return Ok(marked_as_error(refused(format!(
+                        "{tool} was cancelled while it waited for earlier calls to the same \
+                         window, so nothing was done"
+                    ))));
+                }
+            }
         }
         if profile::refused_while_locked(&tool) && seat::session_lock() == seat::SessionLock::Locked
         {
@@ -1670,19 +1711,28 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         None => {}
     }
     live_state::start();
-    let service = UmbrielServer::new(cli.profile, cli.keep_backups)
-        .serve(stdio())
-        .await?;
+    let server = UmbrielServer::new(cli.profile, cli.keep_backups);
+    let (input, output) = stdio();
+    let transport = turns::TakingTurns::over(AsyncRwTransport::new_server(input, output), {
+        let server = server.clone();
+        move |call: &CallToolRequestParams| server.turn_wanted_by(call)
+    });
+    let service = server.serve(transport).await?;
     service.waiting().await?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::UmbrielServer;
+    use super::{Profile, UmbrielServer, turns::LaterCalls, turns::WantedTurn};
+    use crate::handles::CapturedArea;
     use crate::harness::SERVER_SUMMARY;
+    use crate::placement::Rect;
+    use crate::screen::Area;
     use crate::tool_policy::TOOL_ACCESS;
     use rmcp::ServerHandler;
+    use rmcp::model::CallToolRequestParams;
+    use serde_json::json;
 
     #[test]
     fn the_registration_summary_is_the_first_line_of_the_server_instructions() {
@@ -1713,5 +1763,75 @@ mod tests {
             advertised, classified,
             "TOOL_ACCESS must list exactly the advertised tools"
         );
+    }
+
+    #[test]
+    fn a_call_queues_for_the_window_it_names_in_whichever_way_it_names_it() {
+        let server = UmbrielServer::new(Profile::Full, 5);
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let remember = |area_taken: Area| {
+            server.camera.handles().remember(CapturedArea::taken(
+                &area_taken,
+                area,
+                (100, 100),
+                &[],
+                &[],
+            ))
+        };
+        let of_a_window = remember(Area::Window("a".to_owned()));
+        let of_the_screen = remember(Area::WholeScreen);
+        let queued = |later_calls| WantedTurn::at("a", later_calls);
+
+        for (tool, arguments, expected) in [
+            (
+                "type_text",
+                json!({"window_id": "a"}),
+                queued(LaterCalls::WaitForThisCall),
+            ),
+            (
+                "mouse_click",
+                json!({"capture": of_a_window}),
+                queued(LaterCalls::WaitForThisCall),
+            ),
+            ("mouse_click", json!({"capture": of_the_screen}), None),
+            ("mouse_click", json!({"capture": "c99"}), None),
+            (
+                "run_action",
+                json!({"action": "window-focus a"}),
+                queued(LaterCalls::WaitForThisCall),
+            ),
+            (
+                "run_action",
+                json!({"action": "window-close:a"}),
+                queued(LaterCalls::WaitForThisCall),
+            ),
+            (
+                "run_action",
+                json!({"action": "window-move-to-workspace 4 --window a"}),
+                queued(LaterCalls::WaitForThisCall),
+            ),
+            ("run_action", json!({"action": "workspace-switch 4"}), None),
+            (
+                "wait_for_text",
+                json!({"window_id": "a"}),
+                queued(LaterCalls::MayStartBeforeItEnds),
+            ),
+            (
+                "wait_for_change",
+                json!({"window_id": "a"}),
+                queued(LaterCalls::MayStartBeforeItEnds),
+            ),
+            ("key_press", json!({"keys": "Return"}), None),
+            ("list_windows", json!({}), None),
+        ] {
+            let call = CallToolRequestParams::new(tool)
+                .with_arguments(arguments.as_object().cloned().unwrap());
+            assert_eq!(server.turn_wanted_by(&call), expected, "{tool} {arguments}");
+        }
     }
 }

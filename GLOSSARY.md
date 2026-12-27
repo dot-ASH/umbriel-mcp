@@ -24,6 +24,10 @@ _Avoid_: input action, gesture
 A request to alter the user's Umbriel config, which is checked against Umbriel's schema, prepared, and only written after the user approves it.
 _Avoid_: edit, modification
 
+**Turn**:
+A call's place among the calls that name the same window, taken in the order they arrive. A call starts when the calls before it have finished, except that `wait_for_text` and `wait_for_change` hold up no later call.
+_Avoid_: ticket, slot, lock
+
 **Approval**:
 The user's yes to one request, either a config change or starting a program, given in a dialog or by redeeming a one-time confirmation code. It can be extended to later requests of the same kind for the rest of the session.
 _Avoid_: permission, confirmation (for the yes itself)

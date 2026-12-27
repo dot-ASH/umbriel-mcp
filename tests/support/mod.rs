@@ -603,22 +603,15 @@ impl McpProcess {
 
     pub fn notify(&mut self, method: &str, params: Value) {
         let message = json!({"jsonrpc":"2.0", "method":method, "params":params});
-        writeln!(self.input, "{message}").expect("write MCP notification");
-        self.input.flush().expect("flush MCP notification");
+        self.write_to_server(&format!("{message}\n"));
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let message = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
-        writeln!(self.input, "{message}").expect("write MCP request");
-        self.input.flush().expect("flush MCP request");
+        let (id, line) = self.next_request(method, params);
+        self.write_to_server(&line);
 
         loop {
-            let mut line = String::new();
-            self.output.read_line(&mut line).expect("read MCP response");
-            assert!(!line.is_empty(), "MCP server closed stdout unexpectedly");
-            let response: Value = serde_json::from_str(&line).expect("MCP response JSON");
+            let response = self.next_message();
             if response.get("method").is_some() {
                 self.answer_server_request(&response);
                 continue;
@@ -627,6 +620,55 @@ impl McpProcess {
                 return response;
             }
         }
+    }
+
+    pub fn send_tool_calls_together(&mut self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let first_id = self.next_id;
+        let batch: String = calls
+            .iter()
+            .map(|(name, arguments)| self.next_tool_call(name, arguments).1)
+            .collect();
+        self.write_to_server(&batch);
+
+        let mut answers = vec![Value::Null; calls.len()];
+        while answers.iter().any(Value::is_null) {
+            let answer = self.next_message();
+            if let Some(id) = answer.get("id").and_then(Value::as_u64) {
+                answers[(id - first_id) as usize] = answer;
+            }
+        }
+        answers
+    }
+
+    pub fn send_tool_call(&mut self, name: &str, arguments: Value) -> u64 {
+        let (id, line) = self.next_tool_call(name, &arguments);
+        self.write_to_server(&line);
+        id
+    }
+
+    fn next_tool_call(&mut self, name: &str, arguments: &Value) -> (u64, String) {
+        self.next_request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+
+    fn next_request(&mut self, method: &str, params: Value) -> (u64, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        (id, format!("{request}\n"))
+    }
+
+    fn write_to_server(&mut self, lines: &str) {
+        self.input
+            .write_all(lines.as_bytes())
+            .expect("write MCP message");
+        self.input.flush().expect("flush MCP message");
+    }
+
+    fn next_message(&mut self) -> Value {
+        let mut line = String::new();
+        self.output.read_line(&mut line).expect("read MCP message");
+        assert!(!line.is_empty(), "MCP server closed stdout unexpectedly");
+        serde_json::from_str(&line).expect("MCP message JSON")
     }
 
     fn answer_server_request(&mut self, request: &Value) {

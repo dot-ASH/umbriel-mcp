@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Calls that name the same window, by `window_id`, by a screenshot handle of it or in the text of
+  `run_action`, run one at a time in the order they were sent, so typing can no longer overtake
+  the click before it. Calls for different windows, or for none, still run at the same time.
+  `wait_for_text` and `wait_for_change` start after earlier calls to their window but hold up
+  none that follow.
+
 ### Changed
 
 - A pointer or keyboard tool reports a bad argument (an unknown button, scroll direction or
