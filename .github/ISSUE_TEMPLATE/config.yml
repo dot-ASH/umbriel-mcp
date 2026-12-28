@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/dot-ASH/umbriel-mcp/security/advisories/new
+    about: Report a vulnerability privately instead of opening a public issue.
+  - name: Umbriel compositor issues
+    url: https://docs.noctalia.dev/umbriel/
+    about: Problems with Umbriel itself belong to the Umbriel project.
+  - name: Website
+    url: https://umbriel-mcp.sakirashker.com
+    about: Overview, install steps and FAQ.

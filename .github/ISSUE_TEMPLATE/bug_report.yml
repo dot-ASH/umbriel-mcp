@@ -1,0 +1,54 @@
+name: Bug report
+description: Something umbriel-mcp did wrong, or a tool that failed
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you or the agent asked for, what the tool returned, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `umbriel-mcp doctor`
+      description: Run it from a terminal inside the Umbriel session.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "`umbriel-mcp --version` and `umbriel --version`"
+      placeholder: umbriel-mcp 0.6.2, umbriel 0.x (git abc1234)
+    validations:
+      required: true
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Harness
+      options:
+        - pi
+        - Claude Code
+        - VS Code
+        - opencode
+        - Cursor
+        - Zed
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile
+      options:
+        - full (default)
+        - no-exec
+        - read-only
+  - type: input
+    id: distribution
+    attributes:
+      label: Distribution
+      placeholder: Arch Linux, Ubuntu 26.04, Fedora 43, …

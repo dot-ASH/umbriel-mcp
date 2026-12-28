@@ -1,0 +1,21 @@
+name: Feature request
+description: A tool, option or behavior you would like umbriel-mcp to have
+labels: [enhancement]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What you want the agent to be able to do
+      description: Describe the task, not the implementation. An example prompt helps.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What happens today
+      description: Which tools you tried and where they fall short.
+  - type: textarea
+    id: umbriel
+    attributes:
+      label: Umbriel support
+      description: The Umbriel action, IPC request or Wayland protocol this would need, if you know it.
