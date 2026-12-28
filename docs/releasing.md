@@ -134,3 +134,20 @@ so changes to it reach new users as soon as they are pushed. It and `umbriel-mcp
 find the newest release through `releases/latest/download/SHA256SUMS`, so a release is picked
 up the moment its workflow finishes uploading.
 
+## 7. Update the landing page
+
+The landing page at <https://umbriel-mcp.sakirashker.com> lives outside this repository, and no
+test checks it, so it drifts unless it is updated with every release. After the release is out:
+
+1. Set the version badge in the hero to `vX.Y.Z` with a short tagline for the release.
+2. Count the tools in the `TOOL_ACCESS` list in `src/tool_policy.rs` and make every tool count
+   on the page match: the hero, the demo's ACT step, the Capabilities subtitle and README link,
+   and the Workflow diagram.
+3. Read each `### Changed` and `### Breaking` entry in `CHANGELOG.md` since the version the page
+   shows, and reword any page claim it makes wrong: the Safety profiles, the FAQ, the install
+   steps and the harness list.
+4. Add the release notes: the user-visible `CHANGELOG.md` entries for every version since the one
+   the page showed, newest first, a few lines each, in the page's "What's new" block.
+5. Deploy, then fetch the live page and check that the badge shows `vX.Y.Z`, the old tool count
+   appears nowhere, and each reworded claim reads as intended.
+
