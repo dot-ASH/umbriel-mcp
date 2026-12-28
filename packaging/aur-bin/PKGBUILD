@@ -17,8 +17,8 @@ optdepends=('umbriel-git: the compositor this server controls'
             'wf-recorder: screen recording')
 source_x86_64=("$_binary-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/$_binary-v$pkgver-x86_64-linux.tar.gz")
 source_aarch64=("$_binary-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/$_binary-v$pkgver-aarch64-linux.tar.gz")
-sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
+sha256sums_x86_64=('dd44cef4c99c477c33efd83fc95ccb50b694e908a8c8555b61aa1e4fe4824e07')
+sha256sums_aarch64=('75750562f4c6d696f4af7805d18ee667ff4a958d2f0c265e6f9c16d135db12b5')
 
 package() {
   cd "$_binary-v$pkgver-$CARCH-linux"
