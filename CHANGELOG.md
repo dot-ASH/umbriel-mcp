@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.2 (2026-12-28)
+
+### Added
+
+- `resize_window` takes `window_id`, and focuses that window first.
+
+### Changed
+
+- `toggle_fullscreen` with a `window_id` focuses that window first. It used to refuse when the
+  window did not have keyboard focus.
+- `click_text` clicks nothing when several places match equally well, and lists their positions.
+  It used to click the first one.
+
+### Fixed
+
+- Labels inside thinly bordered buttons are read. OCR skipped them, so `click_text` with `Save`
+  could click `Don't Save` or find nothing.
+
 ## 0.6.1 (2026-12-28)
 
 ### Added

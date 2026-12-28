@@ -412,6 +412,7 @@ fn best_without_overlaps<Rank: Ord>(
 
 pub struct Search {
     pub matches: Vec<TextMatch>,
+    pub equally_good_count: usize,
     pub closest: Vec<TextMatch>,
 }
 
@@ -421,6 +422,7 @@ pub fn search_tsv(tsv: &str, needle: &str, upscaled_by: f32) -> Search {
     if wanted.is_empty() {
         return Search {
             matches: Vec::new(),
+            equally_good_count: 0,
             closest: Vec::new(),
         };
     }
@@ -443,6 +445,7 @@ pub fn search_tsv(tsv: &str, needle: &str, upscaled_by: f32) -> Search {
             .collect();
         return Search {
             matches: Vec::new(),
+            equally_good_count: 0,
             closest: best_without_overlaps(closest)
                 .into_iter()
                 .take(CLOSEST_SHOWN)
@@ -459,7 +462,12 @@ pub fn search_tsv(tsv: &str, needle: &str, upscaled_by: f32) -> Search {
         fit.cmp(other_fit)
             .then((span.phrase, span.first).cmp(&(other.phrase, other.first)))
     });
+    let equally_good_count = kept
+        .iter()
+        .take_while(|(fit, ..)| *fit == kept[0].0)
+        .count();
     Search {
+        equally_good_count,
         matches: kept
             .into_iter()
             .map(|(_, alike, span)| span.found_in(&phrases, alike))
@@ -742,6 +750,26 @@ mod tests {
 
         assert_eq!(found[0].text, "Save");
         assert_eq!((found[0].center_x, found[0].center_y), (518, 17));
+    }
+
+    #[test]
+    fn only_matches_that_fit_as_well_as_the_best_count_as_equally_good() {
+        let one_button = tsv(&[
+            tsv_row(10, 10, 40, 14, 90, "Don't"),
+            tsv_row(54, 10, 36, 14, 90, "Save"),
+            tsv_row(500, 10, 36, 14, 90, "Save"),
+        ]);
+        let first_word_unread = tsv(&[
+            tsv_row(54, 10, 36, 14, 90, "Save"),
+            tsv_row(500, 10, 36, 14, 90, "Save"),
+        ]);
+
+        assert_eq!(search_tsv(&one_button, "Save", 1.0).equally_good_count, 1);
+        assert_eq!(
+            search_tsv(&first_word_unread, "Save", 1.0).equally_good_count,
+            2
+        );
+        assert_eq!(search_tsv(&one_button, "Quit", 1.0).equally_good_count, 0);
     }
 
     #[test]

@@ -2989,15 +2989,45 @@ fn input_state_names_the_layer_holding_the_keyboard_and_what_umbriel_cannot_tell
 }
 
 #[test]
-fn fullscreen_for_a_window_without_focus_is_refused_and_toggles_nothing() {
-    let (fake, mut server) = start_input_test();
+fn fullscreen_and_resize_focus_the_window_they_name_first() {
+    for (tool, arguments, action) in [
+        (
+            "toggle_fullscreen",
+            json!({"window_id": "chat"}),
+            "window-toggle-fullscreen",
+        ),
+        (
+            "resize_window",
+            json!({"window_id": "chat", "edge": "right", "delta": 0.1}),
+            "window-modify-width-right:0.1",
+        ),
+    ] {
+        let (fake, mut server) = start_input_test();
+        fake.when_action(
+            "window-focus-warp",
+            vec![
+                (
+                    "focused-window",
+                    json!({"ok": {"id": "chat", "active": true}}),
+                ),
+                (
+                    "outputs",
+                    json!({"ok": [{"name": "DP-1", "enabled": true, "focused": true}]}),
+                ),
+            ],
+        );
 
-    let toggled = server.call_tool("toggle_fullscreen", json!({"window_id": "chat"}));
+        let answer = server.call_tool(tool, arguments);
 
-    let message = error_message(&toggled);
-    assert!(message.contains("nothing was toggled"), "{message}");
-    assert!(message.contains("zen-1"), "{message}");
-    assert_eq!(compositor_actions(&fake), Vec::<String>::new());
+        assert!(
+            answer.to_string().contains("the window was focused first"),
+            "{answer}"
+        );
+        assert_eq!(
+            compositor_actions(&fake),
+            vec!["window-focus-warp:chat", action]
+        );
+    }
 }
 
 #[test]

@@ -331,6 +331,16 @@ impl Camera {
                 "closest": match_facts(&shot, &found.closest),
             })),
         })?;
+        let equally_good = &found.matches[..found.equally_good_count];
+        if equally_good.len() > 1 {
+            return Err(NothingToClick {
+                reason: several_described(target, area, &shot, equally_good),
+                facts: Some(json!({
+                    "area": area_facts(area),
+                    "matches": match_facts(&shot, equally_good),
+                })),
+            });
+        }
         Ok(TextOnScreen {
             text: best.text.clone(),
             center: shot.screen_point(best.center_x, best.center_y),
@@ -696,6 +706,26 @@ fn miss_described(target: &str, area: &Area, shot: &Capture, closest: &[TextMatc
     format!("{missed}; closest: {}", candidates.join(", "))
 }
 
+fn several_described(
+    target: &str,
+    area: &Area,
+    shot: &Capture,
+    equally_good: &[TextMatch],
+) -> String {
+    let choices: Vec<String> = equally_good
+        .iter()
+        .map(|found| ScreenText::on(shot, found).described_as_candidate())
+        .collect();
+    format!(
+        "{} places in {} match {target:?} equally well, so nothing was clicked: {}. Look at a \
+         screenshot to see which one you want, then use mouse_click at its position, or pass a \
+         longer target or a region that holds only that one",
+        equally_good.len(),
+        area.describe(),
+        choices.join("; ")
+    )
+}
+
 fn matches_described(shot: &Capture, matches: &[TextMatch]) -> String {
     let mut lines: Vec<String> = matches
         .iter()
@@ -1020,6 +1050,30 @@ mod tests {
 
         assert!(refusal.to_string().contains("absolute path"), "{refusal}");
         assert!(camera.handles().recall("c1").is_err());
+    }
+
+    #[test]
+    fn a_click_is_refused_with_every_position_when_matches_are_equally_good() {
+        let two_buttons = "Save\n5\t1\t1\t1\t1\t1\t200\t10\t40\t10\t90\tSave";
+        let tools = tools(&[], &[Some(two_buttons)]);
+
+        let refusal = Camera::default()
+            .text_to_click(&tools, &watched_window(), "Save")
+            .unwrap_err();
+
+        assert!(
+            refusal.reason.starts_with(
+                "2 places in window editor match \"Save\" equally well, so nothing was clicked: \
+                 \"Save\" (100% alike, confidence 90) at screen (30, 15) in the box 10,10 40x10; \
+                 \"Save\" (100% alike, confidence 90) at screen (220, 15) in the box 200,10 40x10."
+            ),
+            "{}",
+            refusal.reason
+        );
+        assert_eq!(
+            refusal.facts.unwrap()["matches"].as_array().unwrap().len(),
+            2
+        );
     }
 
     #[test]

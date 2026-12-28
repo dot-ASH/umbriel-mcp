@@ -963,8 +963,74 @@ fn focus_answer(
     ))
 }
 
-pub fn perform(umbriel: &impl Umbriel, request: Request) -> Result<String, String> {
+fn focus_before_acting(
+    umbriel: &impl Umbriel,
+    desktop: &Desktop,
+    window_id: &str,
+) -> Result<Desktop, String> {
+    let focus = WantedFocus {
+        window_id: window_id.to_owned(),
+        warp_pointer: true,
+    };
+    let action = CompositorAction::on_window("window-focus-warp", Some(window_id));
+    focus_answer(umbriel, desktop, &focus, Sending::Typed(&action))?;
     let desktop = umbriel.desktop();
+    match desktop.focused_window() {
+        Ok(Some(focused)) if focused.id == window_id => Ok(desktop),
+        Ok(Some(focused)) => Err(format!(
+            "window {window_id} was focused, but {} took the focus straight afterwards",
+            focused.describe()
+        )),
+        Ok(None) => Err(format!(
+            "window {window_id} was focused, but lost the focus straight afterwards"
+        )),
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+pub fn perform_on(
+    umbriel: &impl Umbriel,
+    chosen_window: Option<&str>,
+    request: Request,
+) -> Result<String, String> {
+    let desktop = umbriel.desktop();
+    let Some(window_id) = chosen_window.map(str::trim) else {
+        return perform_from(umbriel, desktop, request);
+    };
+    let is_missing = desktop
+        .windows()
+        .is_ok_and(|windows| windows.iter().all(|window| window.id != window_id));
+    if window_id.is_empty() || is_missing {
+        return Err(format!(
+            "no window with id {window_id:?}, so {}; list_windows shows the ids",
+            request.nothing_done()
+        ));
+    }
+    if seat::keyboard_holder_on(&desktop, umbriel.session_lock()).window_id() == Some(window_id) {
+        return perform_from(umbriel, desktop, request);
+    }
+    let desktop = focus_before_acting(umbriel, &desktop, window_id).map_err(|reason| {
+        format!(
+            "{}, so {}",
+            reason.trim_end_matches('.'),
+            request.nothing_done()
+        )
+    })?;
+    let focus_note = " (the window was focused first, because it did not have keyboard focus)";
+    perform_from(umbriel, desktop, request)
+        .map(|answer| format!("{answer}{focus_note}"))
+        .map_err(|refusal| format!("{refusal}{focus_note}"))
+}
+
+pub fn perform(umbriel: &impl Umbriel, request: Request) -> Result<String, String> {
+    perform_on(umbriel, None, request)
+}
+
+fn perform_from(
+    umbriel: &impl Umbriel,
+    desktop: Desktop,
+    request: Request,
+) -> Result<String, String> {
     match plan(&request, &desktop) {
         Err(Unplanned::NoFocusedWindow) => Err(format!(
             "no window has focus, so {}",
@@ -1108,7 +1174,8 @@ fn what_changed_after(
 mod tests {
     mod through_the_interface {
         use super::super::{
-            Opened, Request, ResizeEdge, Sending, Umbriel, perform, perform_raw, window_opened_by,
+            Opened, Request, ResizeEdge, Sending, Umbriel, perform, perform_on, perform_raw,
+            window_opened_by,
         };
         use crate::desktop::Desktop;
         use crate::seat::SessionLock;
@@ -1507,6 +1574,99 @@ mod tests {
                 assert_eq!(from_run_action.sent()[1], text);
                 assert_eq!(already_there.sent(), [text]);
             }
+        }
+
+        fn with_focus_on(id: &str, mut listings: Listings) -> Listings {
+            for (command, reply) in &mut listings {
+                if *command == "focused-window" {
+                    *reply = json!({"id": id, "active": true});
+                }
+            }
+            listings.push(("layers", json!([])));
+            listings
+        }
+
+        fn widen() -> Request {
+            Request::from_text("window-modify-width-right 0.1").unwrap()
+        }
+
+        #[test]
+        fn a_named_window_without_focus_is_focused_before_the_action() {
+            let elsewhere = with_the_pointer_on("HDMI-A-1", with_focus_on("b", start()));
+            let focused = with_the_pointer_on("DP-1", with_focus_on("a", start()));
+            let wider = desktop_with(vec![window("DP-1:2", false, 900)], "DP-1:2", "dwindle");
+            let wider = with_the_pointer_on("DP-1", with_focus_on("a", wider));
+            let umbriel = ScriptedUmbriel::replaying(vec![
+                elsewhere,
+                focused.clone(),
+                focused.clone(),
+                wider.clone(),
+            ]);
+            let already_focused = ScriptedUmbriel::replaying(vec![focused, wider]);
+            let resized = "resized: window a (kitty, \"shell\") is now 900x600 (was 800x600)";
+
+            assert_eq!(
+                perform_on(&umbriel, Some("a"), widen()),
+                Ok(format!(
+                    "{resized} (the window was focused first, because it did not have keyboard \
+                     focus)"
+                ))
+            );
+            assert_eq!(
+                umbriel.sent(),
+                ["window-focus-warp a", "window-modify-width-right 0.1"]
+            );
+            assert_eq!(
+                perform_on(&already_focused, Some("a"), widen()),
+                Ok(resized.to_owned())
+            );
+            assert_eq!(already_focused.sent(), ["window-modify-width-right 0.1"]);
+        }
+
+        #[test]
+        fn another_window_that_takes_the_focus_back_is_not_acted_on() {
+            let umbriel = ScriptedUmbriel::replaying(vec![
+                with_focus_on("b", start()),
+                with_focus_on("a", start()),
+                with_focus_on("b", start()),
+            ]);
+
+            let refusal = perform_on(&umbriel, Some("a"), widen()).unwrap_err();
+
+            assert!(
+                refusal.contains("took the focus straight afterwards, so nothing was resized"),
+                "{refusal}"
+            );
+            assert_eq!(umbriel.sent(), ["window-focus-warp a"]);
+        }
+
+        #[test]
+        fn a_blank_or_unknown_window_is_refused_before_anything_is_sent() {
+            for window_id in [" ", "gone"] {
+                let umbriel = ScriptedUmbriel::replaying(vec![with_focus_on("a", start())]);
+
+                let refusal = perform_on(&umbriel, Some(window_id), widen()).unwrap_err();
+
+                assert!(refusal.starts_with("no window with id"), "{refusal}");
+                assert!(umbriel.sent().is_empty());
+            }
+        }
+
+        #[test]
+        fn nothing_is_done_when_the_named_window_cannot_be_focused() {
+            let umbriel = ScriptedUmbriel::replaying(vec![with_the_pointer_on(
+                "HDMI-A-1",
+                with_focus_on("b", start()),
+            )]);
+
+            let refusal = perform_on(&umbriel, Some("a"), widen()).unwrap_err();
+
+            assert!(
+                refusal.contains("did not receive keyboard focus")
+                    && refusal.ends_with(", so nothing was resized"),
+                "{refusal}"
+            );
+            assert_eq!(umbriel.sent(), ["window-focus-warp a"]);
         }
 
         #[test]

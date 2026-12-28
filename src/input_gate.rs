@@ -25,15 +25,11 @@ impl Reading {
         }
     }
 
-    pub fn now() -> Reading {
+    fn now() -> Reading {
         Reading::new(seat::session_lock(), Desktop::fresh())
     }
 
-    pub fn require_keyboard_focus(
-        &self,
-        window_id: &str,
-        nothing_done: &str,
-    ) -> Result<(), String> {
+    fn require_keyboard_focus(&self, window_id: &str, nothing_done: &str) -> Result<(), String> {
         let holder = self.keyboard_holder();
         if holder.window_id() == Some(window_id) {
             return Ok(());

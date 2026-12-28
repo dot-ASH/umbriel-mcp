@@ -113,7 +113,7 @@ planned; this section will switch to `yay -S umbriel-mcp-bin` once it is publish
 
    ```sh
    arch=$(uname -m)   # x86_64 or aarch64
-   tag=v0.6.1
+   tag=v0.6.2
    base="https://github.com/dot-ASH/umbriel-mcp/releases/download/$tag"
    curl -LO "$base/umbriel-mcp-$tag-$arch-linux.tar.gz"
    curl -LO "$base/SHA256SUMS"
@@ -364,6 +364,9 @@ sends nothing.
 
 Umbriel applies fullscreen and resizing to the monitor under the pointer. When that is not the
 focused window's monitor, the pointer is moved onto the window first, and the result says so.
+`toggle_fullscreen` and `resize_window` take a `window_id`: that window is focused first, which
+also shows its workspace, and nothing is done if it cannot be. Pass it when the pointer may be on
+another monitor, because Umbriel takes focus away when the pointer moves to an empty workspace.
 
 Every refusal, failure or "no effect" comes back as a tool result marked `isError`, with one
 sentence saying what is true and what to do next, including when the user declines a launch or a
@@ -374,10 +377,9 @@ change. Only an unknown tool name is a protocol error.
 desktop at the same time; the server tells agents to ask before taking over. To keep input
 where it was meant to go:
 
-- `type_text`, `key_press` and `toggle_fullscreen` take a `window_id`: if that window does not
-  have keyboard focus, nothing is done and the error names what has it, including the lock
-  screen. Without `window_id`, `type_text` and `key_press` are refused when no window or layer
-  surface holds the keyboard.
+- `type_text` and `key_press` take a `window_id`: if that window does not have keyboard focus,
+  nothing is done and the error names what has it, including the lock screen. Without
+  `window_id`, they are refused when no window or layer surface holds the keyboard.
 - `focus_window` refuses at once while the session is locked or a layer surface holds the
   keyboard exclusively. When focus does not arrive, it says why; with focus following the
   mouse, the window under the pointer can take focus straight back, and `warp_cursor: true`
@@ -533,17 +535,19 @@ Screenshots are downscaled to 1024px wide by default and returned as JPEG alongs
 coordinate-mapping note and a capture handle, so a click can be given in image pixels.
 OCR is different: it always runs on the full-resolution capture, because recognising text in
 the downscaled preview finds nothing. Before reading, the capture's contrast is stretched, a dark
-theme is inverted to dark text on light, and captures up to about two 1080p monitors are
-upscaled 2x so small labels are read correctly. `find_text_on_screen` and `click_text` therefore
+theme is inverted to dark text on light, thin borders around buttons are erased because they hide
+the label from OCR, and captures up to about two 1080p monitors are upscaled 2x so small labels
+are read correctly. `find_text_on_screen` and `click_text` therefore
 report absolute screen coordinates directly, and match multi-word phrases such as `Open File`.
 
 Text matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses, so
 `Don't Save` finds `Don’t Save` and `Launch options...` finds `Launch options…` or a misread
 `Launch options..`. A target of 8 or more letters also matches text OCR misread slightly (80%
 alike or closer), which keeps long file names findable. A whole label ranks before the same word
-inside a longer one, so `click_text` with `Save` clicks the Save button, not `Don't Save`. When
-nothing matches, `find_text_on_screen`, `click_text` and `wait_for_text` list up to five
-closest texts with their screen boxes, how alike they are, and OCR's confidence.
+inside a longer one, so when OCR has read both buttons, `click_text` with `Save` clicks Save, not
+`Don't Save`. When several places match equally well, `click_text` clicks nothing and lists their
+positions. When nothing matches, `find_text_on_screen`, `click_text` and `wait_for_text` list up
+to five closest texts with their screen boxes, how alike they are, and OCR's confidence.
 
 Windows, workspaces, outputs and layers are followed through Umbriel's event stream while the
 server runs, so `list_workspaces`, `list_outputs`, `list_layers` and the window list itself come

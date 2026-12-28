@@ -1,6 +1,7 @@
 mod actions;
 mod aiming;
 mod approval;
+mod box_outlines;
 mod capture_target;
 mod capturing;
 mod checked_actions;
@@ -97,6 +98,15 @@ fn checked(request: checked_actions::Request) -> Result<String, ErrorData> {
     }))
 }
 
+fn checked_on(
+    chosen_window: Option<&str>,
+    request: checked_actions::Request,
+) -> Result<String, ErrorData> {
+    tool_answer(tokio::task::block_in_place(|| {
+        checked_actions::perform_on(&checked_actions::LiveUmbriel, chosen_window, request)
+    }))
+}
+
 fn workspaces_of(desktop: &Desktop) -> Result<&[workspaces::Workspace], ErrorData> {
     desktop.workspaces().map_err(failed)
 }
@@ -170,8 +180,8 @@ struct WindowTarget {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct FocusedWindowGuard {
-    /// Only act if this window has keyboard focus; otherwise nothing is done
+struct FullscreenTarget {
+    /// Window id from list_windows; focused first if it is not. Omit to act on the focused window
     window_id: Option<String>,
 }
 
@@ -189,6 +199,8 @@ struct ResizeRequest {
     edge: String,
     /// Signed fraction between -0.9 and 0.9
     delta: f64,
+    /// Window id from list_windows; focused first if it is not. Omit to act on the focused window
+    window_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -990,18 +1002,16 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Toggle fullscreen for the focused window. Pass window_id to toggle only if that window has keyboard focus, so another window is never fullscreened by mistake."
+        description = "Toggle fullscreen for a window. Pass window_id so another window is never fullscreened by mistake: that window is focused first, and nothing is toggled if it cannot be. Without it, the focused window is toggled."
     )]
     fn toggle_fullscreen(
         &self,
-        Parameters(guard): Parameters<FocusedWindowGuard>,
+        Parameters(target): Parameters<FullscreenTarget>,
     ) -> Result<String, ErrorData> {
-        if let Some(id) = &guard.window_id {
-            input_gate::Reading::now()
-                .require_keyboard_focus(id, "nothing was toggled")
-                .map_err(|reason| ErrorData::invalid_params(reason, None))?;
-        }
-        checked(checked_actions::Request::ToggleFullscreen { window_id: None })
+        checked_on(
+            target.window_id.as_deref(),
+            checked_actions::Request::ToggleFullscreen { window_id: None },
+        )
     }
 
     #[tool(description = "Float or tile a window; acts on the focused window when no id is given.")]
@@ -1015,7 +1025,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Resize the focused window by moving one edge by a signed fraction (-0.9 to 0.9)."
+        description = "Resize a window by moving one edge by a signed fraction (-0.9 to 0.9). Pass window_id to choose the window: it is focused first, and nothing is resized if it cannot be. Without it, the focused window is resized."
     )]
     fn resize_window(
         &self,
@@ -1023,10 +1033,13 @@ impl UmbrielServer {
     ) -> Result<String, ErrorData> {
         let edge = checked_actions::ResizeEdge::named(&request.edge)
             .map_err(|reason| ErrorData::invalid_params(reason, None))?;
-        checked(checked_actions::Request::Resize {
-            edge,
-            delta: request.delta,
-        })
+        checked_on(
+            request.window_id.as_deref(),
+            checked_actions::Request::Resize {
+                edge,
+                delta: request.delta,
+            },
+        )
     }
 
     #[tool(
@@ -1225,7 +1238,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Find text on screen and left-click its first match, then report which window has focus. Pass window_id or region to search only there; the window must be on screen. Coordinates are logical screen pixels. It clicks the best match. Matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses (Don't Save finds Don’t Save, Launch options... finds Launch options…), and a target of 8 or more letters also matches text that OCR misread slightly. A whole label ranks before the same word inside a longer one. On a miss the result lists up to five closest texts with their boxes."
+        description = "Find text on screen and left-click it, then report which window has focus. Pass window_id or region to search only there; the window must be on screen. Coordinates are logical screen pixels. It clicks the best match, and clicks nothing when several places match equally well: it lists their positions instead. Matching ignores case, spacing, punctuation, quotes, apostrophes and ellipses (Don't Save finds Don’t Save, Launch options... finds Launch options…), and a target of 8 or more letters also matches text that OCR misread slightly. A whole label ranks before the same word inside a longer one. On a miss the result lists up to five closest texts with their boxes."
     )]
     fn click_text(
         &self,

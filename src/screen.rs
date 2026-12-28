@@ -578,6 +578,8 @@ fn prepared_for_ocr(image_bytes: &[u8]) -> Result<PreparedForOcr> {
     if median_shade(&gray) < MEDIAN_OF_A_DARK_THEME {
         image::imageops::invert(&mut gray);
     }
+    let paper = median_shade(&gray);
+    crate::box_outlines::erase_outlines_around_text(&mut gray, paper);
     let pixels = u64::from(gray.width()) * u64::from(gray.height());
     let upscaled_by = if pixels <= LARGEST_CAPTURE_TO_UPSCALE {
         UPSCALE_FOR_SMALL_TEXT
@@ -670,6 +672,8 @@ mod tests {
     const SMALL_SETTINGS_LABELS: &[u8] =
         include_bytes!("../tests/fixtures/ocr-small-settings-labels.png");
 
+    const BORDERED_BUTTONS: &[u8] = include_bytes!("../tests/fixtures/ocr-bordered-buttons.png");
+
     fn assert_near(actual: (u32, u32), expected: (u32, u32)) {
         let close = |a: u32, b: u32| a.abs_diff(b) <= 8;
         assert!(
@@ -710,6 +714,22 @@ mod tests {
         );
         assert_near((found[0].center_x, found[0].center_y), (319, 174));
         assert!(found[0].confidence > 50.0);
+    }
+
+    #[test]
+    fn labels_inside_thinly_bordered_buttons_are_read_and_told_apart() {
+        let save = find_text(BORDERED_BUTTONS, "Save").expect("ocr");
+        let dont_save = find_text(BORDERED_BUTTONS, "Don't Save").expect("ocr");
+
+        assert_near((save[0].center_x, save[0].center_y), (106, 99));
+        assert_eq!(dont_save.len(), 1);
+        assert_near((dont_save[0].center_x, dont_save[0].center_y), (43, 99));
+        assert_eq!(
+            find_text(BORDERED_BUTTONS, "Launch options...")
+                .expect("ocr")
+                .len(),
+            1
+        );
     }
 
     #[test]
