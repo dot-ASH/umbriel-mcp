@@ -1,5 +1,6 @@
 const MINIMUM_WORD_COLUMNS: usize = 12;
 const WORD_GAP_LIMIT_IN_LINE_HEIGHTS: f32 = 1.2;
+const UNREAD_MARK_GAP_LIMIT_IN_LINE_HEIGHTS: f32 = 1.4;
 
 const SIMILAR_TARGET_CHARACTERS: usize = 8;
 const SIMILARITY_NEEDED: f32 = 0.8;
@@ -39,13 +40,32 @@ impl RecognisedWord {
         self.top + self.height
     }
 
-    fn continues_phrase_of(&self, previous: &RecognisedWord) -> bool {
-        let line_height = self.height.max(previous.height);
-        let on_same_baseline = (self.top - previous.top).abs() <= line_height / 2.0;
-        let gap = self.left - previous.right();
-        on_same_baseline
-            && gap >= -line_height
-            && gap <= line_height * WORD_GAP_LIMIT_IN_LINE_HEIGHTS
+    fn is_only_punctuation(&self) -> bool {
+        !self.text.chars().any(char::is_alphanumeric)
+    }
+
+    fn is_a_mark_within_the_line_of(&self, word: &RecognisedWord) -> bool {
+        self.is_only_punctuation() && self.top >= word.top && self.bottom() <= word.bottom()
+    }
+
+    fn shares_a_line_with(&self, other: &RecognisedWord) -> bool {
+        (self.top - other.top).abs() <= self.height.max(other.height) / 2.0
+            || self.is_a_mark_within_the_line_of(other)
+            || other.is_a_mark_within_the_line_of(self)
+    }
+
+    fn gap_in_line_heights_after(&self, previous: &RecognisedWord) -> f32 {
+        (self.left - previous.right()) / self.height.max(previous.height).max(f32::EPSILON)
+    }
+
+    fn may_continue_phrase_of(&self, previous: &RecognisedWord) -> bool {
+        let gap = self.gap_in_line_heights_after(previous);
+        self.shares_a_line_with(previous)
+            && (-1.0..=UNREAD_MARK_GAP_LIMIT_IN_LINE_HEIGHTS).contains(&gap)
+    }
+
+    fn continues_only_past_an_unread_mark(&self, previous: &RecognisedWord) -> bool {
+        self.gap_in_line_heights_after(previous) > WORD_GAP_LIMIT_IN_LINE_HEIGHTS
     }
 }
 
@@ -83,9 +103,7 @@ fn rows_top_to_bottom(mut words: Vec<RecognisedWord>) -> Vec<Vec<RecognisedWord>
         let joins_current_row = rows
             .last()
             .and_then(|row| row.first())
-            .is_some_and(|first| {
-                (word.top - first.top).abs() <= word.height.max(first.height) / 2.0
-            });
+            .is_some_and(|first| word.shares_a_line_with(first));
         match rows.last_mut() {
             Some(row) if joins_current_row => row.push(word),
             _ => rows.push(vec![word]),
@@ -104,7 +122,7 @@ fn phrases_in_reading_order(words: Vec<RecognisedWord>) -> Vec<Vec<RecognisedWor
             Some(phrase)
                 if phrase
                     .last()
-                    .is_some_and(|last| word.continues_phrase_of(last)) =>
+                    .is_some_and(|last| word.may_continue_phrase_of(last)) =>
             {
                 phrase.push(word)
             }
@@ -318,19 +336,42 @@ impl SpanAt {
     }
 }
 
+fn characters_before_each_mark(needle: &str, comparison: Comparison) -> Vec<usize> {
+    let words: Vec<&str> = needle.split_whitespace().collect();
+    (1..words.len().saturating_sub(1))
+        .filter(|&index| !words[index].chars().any(char::is_alphanumeric))
+        .map(|index| comparison.form(&words[..index].join(" ")).chars().count())
+        .collect()
+}
+
 fn spans_of(
     phrases: &[Vec<RecognisedWord>],
     comparison: Comparison,
     longest_span: usize,
+    characters_before_marks: &[usize],
 ) -> Vec<SpanAt> {
+    let a_mark_may_follow = |read: &[String]| {
+        let characters_read = read.concat().chars().count();
+        characters_before_marks
+            .iter()
+            .any(|before| before.abs_diff(characters_read) <= LONGEST_RUN_OF_MISREAD_CHARACTERS)
+    };
     let mut spans = Vec::new();
     for (phrase, words) in phrases.iter().enumerate() {
         let pieces: Vec<String> = words
             .iter()
             .map(|word| comparison.form(&word.text))
             .collect();
+        let starts_after_a_wide_gap =
+            |index: usize| words[index].continues_only_past_an_unread_mark(&words[index - 1]);
         for first in 0..words.len() {
             for last in first..words.len().min(first + longest_span) {
+                if last > first
+                    && starts_after_a_wide_gap(last)
+                    && !a_mark_may_follow(&pieces[first..last])
+                {
+                    break;
+                }
                 if pieces[first].is_empty() || pieces[last].is_empty() {
                     continue;
                 }
@@ -339,7 +380,8 @@ fn spans_of(
                     first,
                     last,
                     read: pieces[first..=last].concat(),
-                    whole_phrase: first == 0 && last + 1 == words.len(),
+                    whole_phrase: (first == 0 || starts_after_a_wide_gap(first))
+                        && (last + 1 == words.len() || starts_after_a_wide_gap(last + 1)),
                 });
             }
         }
@@ -384,7 +426,12 @@ pub fn search_tsv(tsv: &str, needle: &str, upscaled_by: f32) -> Search {
     }
     let phrases = phrases_in_reading_order(recognised_words(tsv, upscaled_by));
     let longest_span = needle.split_whitespace().count().max(1) + SPAN_WORDS_BEYOND_TARGET;
-    let spans = spans_of(&phrases, comparison, longest_span);
+    let spans = spans_of(
+        &phrases,
+        comparison,
+        longest_span,
+        &characters_before_each_mark(needle, comparison),
+    );
     let (fitting, unfit): (Vec<_>, Vec<_>) = spans
         .into_iter()
         .map(|span| (span.fit_for(&wanted), span))
@@ -605,6 +652,65 @@ mod tests {
             ),
             (10, 10, 324, 14)
         );
+    }
+
+    #[test]
+    fn a_file_name_with_a_dash_matches_whether_the_dash_sits_low_or_was_not_read() {
+        let before_the_dash = [
+            tsv_row(41, 44, 38, 11, 95, "Nafees"),
+            tsv_row(84, 44, 40, 11, 95, "Ashker"),
+            tsv_row(129, 44, 29, 11, 95, "Sakir"),
+        ];
+        let after_the_dash = [
+            tsv_row(172, 44, 52, 11, 95, "Software"),
+            tsv_row(230, 44, 50, 14, 95, "Engineer"),
+            tsv_row(285, 44, 45, 11, 95, "CV.docx}"),
+        ];
+        let low_dash = tsv_row(163, 50, 4, 2, 90, "-");
+        let with_the_dash = [&before_the_dash[..], &[low_dash], &after_the_dash[..]].concat();
+        let without_the_dash = [&before_the_dash[..], &after_the_dash[..]].concat();
+
+        for rows in [with_the_dash, without_the_dash] {
+            for wanted in [
+                "Nafees Ashker Sakir - Software Engineer CV.docx",
+                "Nafees Ashker Sakir - Software Enginexr CV.docx",
+            ] {
+                let found = matches_in_tsv(&tsv(&rows), wanted);
+                assert_eq!(found.len(), 1, "{wanted}");
+                assert_eq!((found[0].left, found[0].width), (41, 289), "{wanted}");
+            }
+        }
+    }
+
+    #[test]
+    fn buttons_a_little_over_a_word_gap_apart_stay_separate() {
+        let rows = tsv(&[
+            tsv_row(10, 10, 36, 11, 90, "Don't"),
+            tsv_row(50, 10, 26, 11, 90, "Save"),
+            tsv_row(90, 10, 26, 11, 90, "Save"),
+            tsv_row(130, 10, 40, 11, 90, "Settings"),
+        ]);
+
+        let save = matches_in_tsv(&rows, "Save");
+
+        assert_eq!((save[0].left, save[1].left), (90, 50));
+        assert_eq!(matches_in_tsv(&rows, "Don't Save").len(), 1);
+        assert!(matches_in_tsv(&rows, "Save Settings").is_empty());
+        assert!(matches_in_tsv(&rows, "Don't - Save Settings").is_empty());
+    }
+
+    #[test]
+    fn a_mark_below_a_line_does_not_join_it() {
+        let rows = tsv(&[
+            tsv_row(10, 10, 40, 12, 90, "Save"),
+            tsv_row(55, 30, 6, 2, 90, "-"),
+            tsv_row(63, 10, 40, 12, 90, "Cancel"),
+        ]);
+
+        let found = matches_in_tsv(&rows, "Save");
+
+        assert_eq!(found[0].text, "Save");
+        assert!(matches_in_tsv(&rows, "Save Cancel").len() == 1);
     }
 
     #[test]

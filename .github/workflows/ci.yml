@@ -26,6 +26,11 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo build --locked
       - run: cargo test --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test pi's approval dialog
+        run: node --test tests/pi_approval_dialog.test.mjs
 
   static:
     runs-on: ubuntu-latest

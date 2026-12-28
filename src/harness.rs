@@ -130,7 +130,7 @@ impl Harness {
                 PI_SERVERS_KEY,
                 every_pi_agent_folder()
                     .iter()
-                    .map(|folder| folder.join("mcp.json"))
+                    .map(|folder| pi_config_in(folder))
                     .collect(),
             ),
             Harness::ClaudeCode => WhereRegistered::InItsOwnCli(CLAUDE_CLI),
@@ -311,6 +311,17 @@ pub fn pi_approval_dialog_in(agent_folder: &Path) -> PathBuf {
     agent_folder
         .join("extensions")
         .join(PI_APPROVAL_EXTENSION_FILE)
+}
+
+pub fn pi_config_in(agent_folder: &Path) -> PathBuf {
+    agent_folder.join("mcp.json")
+}
+
+pub fn pi_servers_in(agent_folder: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = std::fs::read_to_string(pi_config_in(agent_folder)).ok()?;
+    let config: serde_json::Value =
+        jsonc_parser::parse_to_serde_value(&text, &jsonc_parser::ParseOptions::default()).ok()?;
+    config[PI_SERVERS_KEY].as_object().cloned()
 }
 
 pub fn pi_approval_dialogs() -> Vec<PathBuf> {

@@ -14,11 +14,13 @@ mod handles;
 mod harness;
 mod input;
 mod input_gate;
+mod installed_apps;
 mod ipc;
 mod keyboard;
 mod launching;
 mod listing;
 mod live_state;
+mod pi_dialog;
 mod placement;
 mod profile;
 mod recording;
@@ -42,6 +44,7 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use capture_target::{CaptureTarget, Purpose};
 use clap::Parser;
 use desktop::Desktop;
+use installed_apps::InstalledApps;
 use profile::Profile;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
@@ -197,8 +200,11 @@ struct RawAction {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SpawnRequest {
-    /// Command line to run
-    command: String,
+    /// Name of an installed app, such as "firefox" or "Files", or a command line to run; omit it
+    /// to open url in the user's default browser
+    command: Option<String>,
+    /// http or https address to open, in the browser command names or in the default browser
+    url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -451,7 +457,8 @@ struct ConfigSection {
 struct KeybindRequest {
     /// Key chord as Umbriel writes it, such as "Mod+F" or "Mod+Shift+Return"
     chord: String,
-    /// Umbriel action, as listed by list_actions, such as "window-toggle-fullscreen" or "spawn:kitty"
+    /// Umbriel action, as listed by list_actions, such as "window-toggle-fullscreen". Write arguments the way list_actions shows them: older Umbriel
+    /// takes "spawn:kitty", newer takes "spawn kitty"
     action: String,
     /// Repeat the action while the keys are held; omit to keep Umbriel's default
     repeat: Option<bool>,
@@ -683,35 +690,27 @@ impl UmbrielServer {
             capture_target::CaptureAnswer::NotChosen(message) => {
                 Err(ErrorData::invalid_request(message, None))
             }
-            capture_target::CaptureAnswer::NoDialog => {
-                let length_question = if ask_length {
-                    format!(
-                        " Also ask how long to record (default {}) and pass it as \
-                         duration_seconds.",
-                        capture_target::human_duration(capture_target::DEFAULT_RECORDING_SECONDS)
-                    )
-                } else {
-                    String::new()
-                };
-                Ok(Chosen::Nothing(format!(
-                    "Nothing was captured yet. This client cannot ask the user directly, so ask \
-                     them what to capture, then call this tool again with their choice and \
-                     ask_user_what_to_capture unset.{length_question}\n{}",
-                    capture_target::choices_for_the_model(&choices)
-                )))
-            }
+            capture_target::CaptureAnswer::NoDialog => Ok(Chosen::Nothing(
+                capture_target::question_for_the_chat(&choices, ask_length),
+            )),
         }
     }
 
-    async fn launch_after_asking(
+    async fn launch_as_decided(
         &self,
         peer: &Peer<RoleServer>,
-        launch: launching::Launch,
+        decision: Result<launching::Decision, String>,
     ) -> Result<String, ErrorData> {
-        self.launch_approvals
-            .ask_then_finish(peer, launch, launching::start)
-            .await
-            .map_err(failed)
+        match decision.map_err(refused)? {
+            launching::Decision::OpenWithoutAsking(launch) => {
+                launching::open_without_asking(&launch).map_err(failed)
+            }
+            launching::Decision::Ask(launch) => self
+                .launch_approvals
+                .ask_then_finish(peer, launch, launching::start)
+                .await
+                .map_err(failed),
+        }
     }
 
     async fn capture_what_was_asked(
@@ -1046,7 +1045,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Launch a command through the compositor with an activation token. The user is asked first unless they allowed starting programs for the rest of this session.",
+        description = "Open an installed app or run a command, and report the window that opened. An installed app given by name alone opens without asking the user, and so does an http or https url in a browser; pass only url to use the default browser. Prefer these to xdg-open or a full path. Terminals, extra arguments, files and any other command ask the user first, unless they allowed starting programs for the rest of this session.",
         annotations(destructive_hint = true)
     )]
     async fn launch_app(
@@ -1054,12 +1053,16 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<SpawnRequest>,
     ) -> Result<String, ErrorData> {
-        self.launch_after_asking(&peer, launching::Launch::App(request.command))
-            .await
+        let decision = launching::decide(
+            &InstalledApps::in_the_app_menu(),
+            request.command.as_deref(),
+            request.url.as_deref(),
+        );
+        self.launch_as_decided(&peer, decision).await
     }
 
     #[tool(
-        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) ask the user first, like launch_app. Focusing a window, switching or moving to a workspace (silently or by column too), toggling floating, fullscreen or the overview, resizing, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
+        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) follow the same rules as launch_app: an installed app by name opens, anything else asks the user first. Focusing a window, switching or moving to a workspace (silently or by column too), toggling floating, fullscreen or the overview, resizing, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
     )]
     async fn run_action(
         &self,
@@ -1071,9 +1074,9 @@ impl UmbrielServer {
             .permit_action("run_action", &request.action)
             .map_err(refused)?;
         if profile::is_spawn_action(&request.action) {
-            return self
-                .launch_after_asking(&peer, launching::Launch::Action(request.action))
-                .await;
+            let decision =
+                launching::decide_action(&InstalledApps::in_the_app_menu(), &request.action);
+            return self.launch_as_decided(&peer, decision).await;
         }
         tool_answer(tokio::task::block_in_place(|| {
             checked_actions::perform_raw(&checked_actions::LiveUmbriel, &request.action)
@@ -1592,7 +1595,7 @@ impl UmbrielServer {
 
 #[tool_handler(
     name = "umbriel-mcp",
-    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come from Umbriel's IPC socket and its event stream. Actions check their effect and say what changed; a result marked as an error means nothing changed or the action was refused, and says what is true instead. Use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. Starting a program (launch_app, or run_action with spawn) asks the user the same way; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus. Calls that name the same window, by window_id or by a capture of it, run one at a time in the order you send them; calls that name no window can overtake each other, so send those one by one when the order matters. To click something you saw in a screenshot, pass the capture handle it returned with x, y in the image's own pixels; every other coordinate is in logical screen pixels. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
+    instructions = "Inspect and control this desktop's windows, workspaces, monitors, input, screen and clipboard (Umbriel Wayland compositor).\n\nThis desktop runs Umbriel, not Hyprland, Sway, i3 or X11, so hyprctl, swaymsg, i3-msg, wmctrl and xdotool do not work here; answer questions about open windows, workspaces and monitors with these tools. Each monitor has its own numbered workspaces: list_windows with workspace \"4\" shows workspace 4 on every monitor. Users often write \"ws\" for workspace, as in \"ws 1\", \"ws1\" or \"ws2 on DP-1\": pass just the number or name (\"1\") as the workspace. When they say \"look at my ws 1\" or \"what's on workspace 1\", call list_windows with workspace \"1\", then screenshot each window there by window_id; that works without switching workspaces, even when workspace 1 is not shown. Only switch workspaces when they ask to go to one. Window and workspace state come from Umbriel's IPC socket and its event stream. Actions check their effect and say what changed; a result marked as an error means nothing changed or the action was refused, and says what is true instead. Use run_action for any compositor action without a dedicated tool. For questions about Umbriel itself, use umbriel_info (version and state), list_actions (what it can do), config_options (valid config keys) and read_config (the user's keybinds and settings) instead of guessing. Change settings with set_option and reset_option, keybinds with set_keybind and remove_keybind, and rule lists such as window_rule with add_rule, replace_rule and remove_rule, rather than editing the config file directly. Every config change needs the user's approval: where the client supports it the user is asked in a dialog; otherwise the tool returns a preview and a confirmation code, and you must show the user the change, ask whether to apply it and whether to keep a backup, and wait for their explicit answer before calling apply_config_change. Never approve a change on the user's behalf. To open an app or a web page, call launch_app with the app's name, or with only url for the user's default browser: installed apps and http or https pages in a browser open without asking. Any other program, and every terminal, asks the user the same way as a config change; without a dialog it returns a code for confirm_launch, which you may use only after the user agrees. When the user asks for a screenshot or a recording without saying what to capture, set ask_user_what_to_capture so they choose the whole screen, a monitor or a window; when you capture for your own purposes, leave it unset so you are never kept waiting.\n\nThe mouse and keyboard are the user's own, on a desktop they may be using at the same time. Ask the user before you click, type or press keys in their windows, unless they asked you to. Prefer capturing one window by window_id over whole monitors: it is sharper and leaves out their other windows. Pass window_id to type_text and key_press so nothing is typed when another window has focus. Calls that name the same window, by window_id or by a capture of it, run one at a time in the order you send them; calls that name no window can overtake each other, so send those one by one when the order matters. To click something you saw in a screenshot, pass the capture handle it returned with x, y in the image's own pixels; every other coordinate is in logical screen pixels. After acting, use wait_for_change (it compares with your previous capture of the same window) or wait_for_text instead of sleeping and re-capturing. If focus or a window title changed without you, the user is probably using the desktop: stop and ask."
 )]
 impl ServerHandler for UmbrielServer {
     async fn call_tool(
@@ -1677,6 +1680,9 @@ enum Command {
         /// For pi, do not install the extension that shows approval dialogs
         #[arg(long)]
         no_extension: bool,
+        /// For pi, install or refresh only that extension and leave the registration alone
+        #[arg(long, conflicts_with_all = ["no_extension", "profile"])]
+        only_extension: bool,
     },
     /// Unregister umbriel-mcp from every harness and remove this binary
     Uninstall {
@@ -1704,7 +1710,15 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             harness,
             profile,
             no_extension,
-        }) => return Ok(register::run(harness, profile, !no_extension)),
+            only_extension,
+        }) => {
+            let dialog = match (only_extension, no_extension) {
+                (true, _) => register::PiDialog::Only,
+                (false, true) => register::PiDialog::Skipped,
+                (false, false) => register::PiDialog::WithTheServer,
+            };
+            return Ok(register::run(harness, profile, dialog));
+        }
         Some(Command::Uninstall { yes, keep_binary }) => {
             return Ok(uninstall::run(yes, keep_binary));
         }

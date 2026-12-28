@@ -13,6 +13,23 @@ const TOOLS_THAT_HOLD_A_CONFIG_CHANGE = new Set(
   ),
 );
 
+const TOOLS_THAT_ASK_WHAT_TO_CAPTURE = new Set(
+  ["screenshot", "screenshot_with_ocr", "start_recording"].map((tool) => SERVER_TOOL_PREFIX + tool),
+);
+const NOTHING_CAPTURED_YET = "Nothing was captured yet.";
+const CAPTURE_CHOICE = /^- (.*): (?:(output|window_id) "([^"]+)"|leave output and window_id empty)$/;
+const RECORDING_LENGTHS = {
+  "30 seconds": 30,
+  "1 minute": 60,
+  "2 minutes": 120,
+  "5 minutes": 300,
+  "10 minutes": 600,
+  "30 minutes": 1800,
+  "1 hour": 3600,
+};
+
+type CaptureChoice = { title: string; target: Record<string, string> };
+
 type Held = { kind: "config" | "launch"; preview: string };
 
 const CONFIG_CHOICES = {
@@ -65,6 +82,48 @@ function onOneLine(command: string): string {
   return command.replace(/\n/g, "\\n").replace(/\t/g, "\\t");
 }
 
+function captureChoicesIn(text: string): CaptureChoice[] {
+  return text.split("\n").flatMap((line) => {
+    const choice = CAPTURE_CHOICE.exec(line);
+    if (!choice) return [];
+    const [, title, argument, value] = choice;
+    return [{ title: showingHiddenCharacters(title), target: argument ? { [argument]: value } : {} }];
+  });
+}
+
+function asksForALength(text: string): boolean {
+  return text.slice(0, text.indexOf("\n")).includes("duration_seconds");
+}
+
+async function askWhatToCapture(
+  text: string,
+  recording: boolean,
+  select: (title: string, options: string[]) => Promise<string | undefined>,
+): Promise<Record<string, string | number> | undefined> {
+  const choices = captureChoicesIn(text);
+  const numberedTitles = choices.map(({ title }, index) => `${index + 1}. ${title}`);
+  const picked = await select(
+    recording ? "What should be recorded?" : "What should the screenshot show?",
+    numberedTitles,
+  );
+  const choice = picked === undefined ? undefined : choices[numberedTitles.indexOf(picked)];
+  if (!choice) return undefined;
+  if (!asksForALength(text)) return choice.target;
+  const length = await select("How long should it record?", Object.keys(RECORDING_LENGTHS));
+  const seconds = RECORDING_LENGTHS[length as keyof typeof RECORDING_LENGTHS];
+  return seconds === undefined ? undefined : { ...choice.target, duration_seconds: seconds };
+}
+
+function captureInstructionsForTheModel(toolName: string, chosen: Record<string, string | number>): string {
+  const tool = toolName.slice(SERVER_TOOL_PREFIX.length);
+  const chosenArguments = Object.keys(chosen).length > 0 ? `with ${JSON.stringify(chosen)}` : "with no output or window_id";
+  return (
+    `Nothing was captured yet. The user chose what to capture in pi's own dialog, so call ${tool} again ` +
+    `right away ${chosenArguments}, keep your other arguments, and leave ask_user_what_to_capture ` +
+    `unset. Do not ask in the chat.`
+  );
+}
+
 function instructionsForTheModel(held: Held, code: string): string {
   const tool = held.kind === "config" ? "apply_config_change" : "confirm_launch";
   const what = held.kind === "config" ? "Nothing has been written yet." : "Nothing was started yet.";
@@ -78,6 +137,21 @@ function instructionsForTheModel(held: Held, code: string): string {
 
 export default function umbrielApproval(pi: ExtensionAPI) {
   const held = new Map<string, Held>();
+
+  pi.on("tool_result", async (event, ctx) => {
+    if (!TOOLS_THAT_ASK_WHAT_TO_CAPTURE.has(event.toolName) || event.isError || !ctx.hasUI) return;
+    const text = textOf(event.content);
+    if (!text.startsWith(NOTHING_CAPTURED_YET) || captureChoicesIn(text).length === 0) return;
+    const chosen = await askWhatToCapture(text, event.toolName.endsWith("start_recording"), (title, options) =>
+      ctx.ui.select(title, options),
+    );
+    if (!chosen) {
+      const declined =
+        "The user did not choose what to capture, so nothing was captured. Do not retry unless the user asks.";
+      return { content: [{ type: "text", text: declined }], isError: true };
+    }
+    return { content: [{ type: "text", text: captureInstructionsForTheModel(event.toolName, chosen) }] };
+  });
 
   pi.on("tool_result", async (event) => {
     const kind = kindHeldBy(event.toolName);

@@ -15,9 +15,10 @@ clipboard use Wayland protocols directly. Only screen capture and OCR call exter
 ## Read this before installing
 
 **Full access means full control of your desktop.** In the default `full` profile an agent
-connected to this server can launch arbitrary commands, type and click anywhere, read and
-overwrite your clipboard, and see your screen. Anything on screen or in the clipboard is
-visible to the model. Use the [profiles](#profiles) to grant less.
+connected to this server can open your installed apps without asking, run any command you
+approve, type and click anywhere, read and overwrite your clipboard, and see your screen.
+Anything on screen or in the clipboard is visible to the model. Use the [profiles](#profiles)
+to grant less.
 
 This is a best-effort personal project that tracks an actively evolving compositor. Expect
 0.x behavior changes, and expect it to break when Umbriel changes. There is no support
@@ -112,7 +113,7 @@ planned; this section will switch to `yay -S umbriel-mcp-bin` once it is publish
 
    ```sh
    arch=$(uname -m)   # x86_64 or aarch64
-   tag=v0.6.0
+   tag=v0.6.1
    base="https://github.com/dot-ASH/umbriel-mcp/releases/download/$tag"
    curl -LO "$base/umbriel-mcp-$tag-$arch-linux.tar.gz"
    curl -LO "$base/SHA256SUMS"
@@ -186,11 +187,12 @@ umbriel-mcp update --check    # only report whether one exists
 `update` downloads the latest release, checks it against `SHA256SUMS`, confirms the new
 binary runs and reports the expected version, and only then replaces the old one, so a failed
 update leaves the old binary working. Restart your harness afterwards; running sessions keep
-the old version. `umbriel-mcp doctor` also says when a newer version exists. Nothing checks for
-updates in the background.
+the old version, and `umbriel-mcp doctor` lists them. It also says when a newer version exists.
+Nothing checks for updates in the background.
 
 - If the binary is in a folder you cannot write to, such as `/usr/local/bin`, it asks you to run
-  `sudo umbriel-mcp update`.
+  `sudo umbriel-mcp update`. With `sudo` it leaves pi's approval dialog alone and tells you how
+  to refresh it yourself.
 - If it was installed by a package manager (pacman or makepkg, `cargo install`, Nix), it refuses
   and tells you the package manager's command instead, so the two never disagree.
 - Versions before 0.3.0 cannot update themselves to a signed release; run the install script
@@ -300,15 +302,26 @@ call the profile does not allow returns an error that names the profile.
 
 | Profile | Allows |
 |---|---|
-| `full` (default) | everything, including `launch_app` and spawn actions, which ask you first |
+| `full` (default) | everything, including `launch_app` and spawn actions; anything but opening an installed app or a web page asks you first |
 | `no-exec` | everything except starting programs: `launch_app` and any `run_action` that spawns are refused |
 | `read-only` | queries, screenshots, OCR, and reading the clipboard |
 
 `no-exec` stops the server from starting programs; it is not a sandbox. An agent that can
 type into a focused terminal can still run commands through the input tools.
 
-In `full`, starting a program (`launch_app`, or `run_action` with `spawn`) asks you first and
-shows the exact command, the same way config changes do: a dialog where the client supports
+In `full`, `launch_app` and `run_action` with `spawn` open these without asking you:
+
+- an app from your app menu, given by name alone. It is started with the command from its own
+  menu entry, never one the model wrote.
+- an `http` or `https` address in a browser, or in your default browser when none is named.
+
+Terminals, apps that run inside one, launchers that can run commands (such as rofi), extra
+arguments, files, other kinds of address and every
+other command still ask. Two limits to know about: a code editor opens without asking even if it
+has a terminal built in (as does a terminal whose menu entry never says it is one), and a misled agent could put private text into a web address it opens.
+Use `no-exec` to block all of it.
+
+When a program does need your approval, umbriel-mcp shows the exact command, the same way config changes do: a dialog where the client supports
 one, otherwise a one-time code the model passes to `confirm_launch` after you agree. The
 question offers to stop asking about programs for the rest of the session; that permission is
 separate from the one for config changes, and a new session asks again.
@@ -343,8 +356,14 @@ Each action checks its effect in Umbriel's state before answering: up to 1 secon
 `close_window` and `kill_window`. The result says what changed, such as `moved: window a
 (kitty, "shell") is now on DP-1:4 (id DP-1:9)`. An action that had no effect is an error stating
 the actual state, such as `unchanged: window a (kitty, "shell") is still on DP-1:2 after 1 s`.
+Starting a program waits up to 5 seconds and names the window that opened, or says none did.
 A close that makes the app ask something returns `still open: <app> is asking "<title>"` with
-the dialog's window id. Asking for a state that already holds sends nothing.
+the dialog's window id. A question drawn inside the app's own window is invisible to Umbriel, so
+the result then only says the app may be asking something. Asking for a state that already holds
+sends nothing.
+
+Umbriel applies fullscreen and resizing to the monitor under the pointer. When that is not the
+focused window's monitor, the pointer is moved onto the window first, and the result says so.
 
 Every refusal, failure or "no effect" comes back as a tool result marked `isError`, with one
 sentence saying what is true and what to do next, including when the user declines a launch or a
@@ -382,8 +401,8 @@ where it was meant to go:
   right, as a real mouse wheel does, so apps that only react to wheel notches (egui apps, for
   example) scroll too. The result names the screen point and the window under it.
 
-**About Umbriel itself** — `umbriel_info` (version, keyboard layouts, submap, color and
-tearing state), `list_actions` (every action `run_action` and keybinds accept, filterable),
+**About Umbriel itself** — `umbriel_info` (umbriel-mcp and Umbriel versions, keyboard
+layouts, submap, color and tearing state), `list_actions` (every action `run_action` and keybinds accept, filterable),
 `config_options` (exact config keys with types, defaults and allowed values, from Umbriel's own
 schema), `read_config` (your config or one section such as `keybinds`, plus validation). These
 read from the installed `umbriel` command and your config, so they match the version you run.
@@ -414,9 +433,12 @@ rule as JSON and a position counted from 1 in the order `read_config` shows.
 installs a small pi extension (`~/.pi/agent/extensions/umbriel-approval.ts`, or under
 `$PI_CODING_AGENT_DIR`) that asks you in pi's own dialog whenever the model uses a confirmation
 code: for config changes (apply, apply without a backup, apply and stop asking this session,
-or don't apply) and for starting programs. The model cannot answer that dialog or choose the
-session permission for you. Run `umbriel-mcp install pi` again after updating to refresh it,
-pass `--no-extension` to skip it, and `umbriel-mcp uninstall` removes it. The source is in
+or don't apply), for starting programs, and for choosing what to capture. The model cannot answer that dialog or choose the
+session permission for you. Without the extension pi asks in the chat, and
+`umbriel-mcp doctor` says so. If you added the server to pi yourself, or updated with a package
+manager, run `umbriel-mcp install pi --only-extension`: it installs or refreshes the dialog and
+leaves your registration alone. `umbriel-mcp update` refreshes an installed dialog for you. Pass
+`--no-extension` to `install pi` to skip it; `umbriel-mcp uninstall` removes it. The source is in
 [`integrations/pi/umbriel-approval.ts`](integrations/pi/umbriel-approval.ts).
 
 **Making several changes in a row** — the approval also offers to stop asking for the rest of

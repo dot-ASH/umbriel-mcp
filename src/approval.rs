@@ -285,7 +285,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn kitty() -> Launch {
-        Launch::App("kitty".to_owned())
+        Launch::Command("kitty".to_owned())
     }
 
     fn started(launch: &Launch, _: ()) -> Result<String> {

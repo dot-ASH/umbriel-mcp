@@ -32,6 +32,10 @@ _Avoid_: ticket, slot, lock
 The user's yes to one request, either a config change or starting a program, given in a dialog or by redeeming a one-time confirmation code. It can be extended to later requests of the same kind for the rest of the session.
 _Avoid_: permission, confirmation (for the yes itself)
 
+**Installed app**:
+A program with an entry in the user's app menu, which umbriel-mcp starts with that entry's own command. One that gives no command line (a terminal, an app inside one, or a launcher that runs commands) opens without an approval.
+_Avoid_: application, desktop entry (in names), program (which is anything that can be started)
+
 **Harness**:
 A program that runs an agent and connects it to umbriel-mcp, such as pi, Claude Code or Zed.
 _Avoid_: client (in names), editor, host

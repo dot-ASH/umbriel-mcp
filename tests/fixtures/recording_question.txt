@@ -1,0 +1,4 @@
+Nothing was captured yet. This client cannot ask the user directly, so ask them what to capture, then call this tool again with their choice and ask_user_what_to_capture unset. Also ask how long to record (default 30 seconds) and pass it as duration_seconds.
+- Whole monitor DP-1 (1920x1080): output "DP-1"
+- Window: notes: window_id "fake" (kitty, workspace DP-1:1): window_id "real"
+- Window: notes (kitty, workspace DP-1:2): window_id "other"

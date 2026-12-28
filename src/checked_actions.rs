@@ -4,11 +4,19 @@ use crate::seat::{self, KeyboardHolder, SessionLock};
 use crate::workspaces::Workspace;
 use std::time::Duration;
 
+const STARTS_OF_OTHER_RESIZING_ACTIONS: [&str; 4] = [
+    "window-set-",
+    "window-cycle-",
+    "window-modify-",
+    "window-toggle-maximize",
+];
 const ACTION_WAIT: Duration = Duration::from_secs(1);
 const CLOSING_WAIT: Duration = Duration::from_secs(3);
 const FOCUS_WAIT: Duration = Duration::from_secs(2);
 
 const RECHECK_EVERY: Duration = Duration::from_millis(50);
+const OPENING_WAIT: Duration = Duration::from_secs(5);
+const RECOGNITION_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowFlag {
@@ -63,6 +71,7 @@ enum Expectation {
     WindowGone {
         window_id: String,
         windows_before: Vec<String>,
+        app_may_ask_first: bool,
     },
 }
 
@@ -109,11 +118,35 @@ fn waited(wait: Duration) -> String {
     format!("{} s", wait.as_secs())
 }
 
+enum WindowFoundBy<'a> {
+    PointersOutput(&'a str),
+    IdInThePlannedAction,
+    ActionAsWritten,
+}
+
 impl Expectation {
     pub fn wait(&self) -> Duration {
         match self {
             Expectation::WindowGone { .. } => CLOSING_WAIT,
             _ => ACTION_WAIT,
+        }
+    }
+
+    fn window_found_by(&self) -> WindowFoundBy<'_> {
+        match self {
+            Expectation::WindowFlagFlipped {
+                window_id,
+                flag: WindowFlag::Fullscreen,
+                ..
+            }
+            | Expectation::WindowResized { window_id, .. } => {
+                WindowFoundBy::PointersOutput(window_id)
+            }
+            Expectation::WindowFlagFlipped {
+                flag: WindowFlag::Floating,
+                ..
+            } => WindowFoundBy::IdInThePlannedAction,
+            _ => WindowFoundBy::ActionAsWritten,
         }
     }
 
@@ -227,6 +260,7 @@ impl Expectation {
         let Expectation::WindowGone {
             window_id,
             windows_before,
+            ..
         } = self
         else {
             return None;
@@ -287,9 +321,19 @@ impl Expectation {
                 "unchanged: the overview is still {} after {after}",
                 if *open { "shut" } else { "open" }
             ),
-            Expectation::WindowGone { window_id, .. } => format!(
-                "unchanged: {} is still open after {after}",
-                window_name(desktop, window_id)
+            Expectation::WindowGone {
+                window_id,
+                app_may_ask_first,
+                ..
+            } => format!(
+                "unchanged: {} is still open after {after}{}",
+                window_name(desktop, window_id),
+                if *app_may_ask_first {
+                    "; it may be asking something inside its window, such as whether to save, so \
+                     take a screenshot of it"
+                } else {
+                    ""
+                }
             ),
         }
     }
@@ -601,20 +645,19 @@ fn target_window(desktop: &Desktop, chosen: &Option<String>) -> Result<String, U
 
 fn flipped(
     desktop: &Desktop,
-    request: &Request,
-    chosen: &Option<String>,
+    action: CompositorAction,
+    window_id: String,
     flag: WindowFlag,
-) -> Result<Plan, Unplanned> {
-    let window_id = target_window(desktop, chosen)?;
+) -> Plan {
     let was = window(desktop, &window_id).is_some_and(|window| flag.of(window));
-    Ok(Plan::Checked {
-        action: CompositorAction::on_window(request.action_name(), chosen.as_deref()),
+    Plan::Checked {
+        action,
         expectation: Expectation::WindowFlagFlipped {
             window_id,
             flag,
             was,
         },
-    })
+    }
 }
 
 fn moved_to(
@@ -662,11 +705,20 @@ fn plan(request: &Request, desktop: &Desktop) -> Result<Plan, Unplanned> {
             moved_to(desktop, request, workspace, output)
         }
         Request::ToggleFloating { window_id } => {
-            flipped(desktop, request, window_id, WindowFlag::Floating)
+            let window_id = target_window(desktop, window_id)?;
+            Ok(flipped(
+                desktop,
+                CompositorAction::on_window(request.action_name(), Some(&window_id)),
+                window_id,
+                WindowFlag::Floating,
+            ))
         }
-        Request::ToggleFullscreen { window_id } => {
-            flipped(desktop, request, window_id, WindowFlag::Fullscreen)
-        }
+        Request::ToggleFullscreen { window_id } => Ok(flipped(
+            desktop,
+            CompositorAction::on_window(request.action_name(), window_id.as_deref()),
+            target_window(desktop, window_id)?,
+            WindowFlag::Fullscreen,
+        )),
         Request::Resize { delta, .. } => {
             let window_id = target_window(desktop, &None)?;
             let action = CompositorAction::by_delta(request.action_name(), *delta);
@@ -710,6 +762,7 @@ fn plan(request: &Request, desktop: &Desktop) -> Result<Plan, Unplanned> {
             expectation: Expectation::WindowGone {
                 window_id: target_window(desktop, window_id)?,
                 windows_before: window_ids(desktop),
+                app_may_ask_first: matches!(request, Request::Close { .. }),
             },
         }),
     }
@@ -738,6 +791,68 @@ fn desktop_once_settled(
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Opened {
+    Recognised(Window),
+    Unrecognised(Vec<Window>),
+    Nothing { waited_seconds: u64 },
+    NotChecked,
+}
+
+fn windows_not_among(desktop: &Desktop, known_ids: &[String]) -> Vec<Window> {
+    desktop
+        .windows()
+        .unwrap_or_default()
+        .iter()
+        .filter(|window| !window.id.is_empty() && !known_ids.contains(&window.id))
+        .cloned()
+        .collect()
+}
+
+fn window_of_an_app_named(windows: &[Window], names: &[String]) -> Option<Window> {
+    windows
+        .iter()
+        .find(|window| {
+            window
+                .app_id
+                .as_ref()
+                .is_some_and(|app_id| names.iter().any(|name| name.eq_ignore_ascii_case(app_id)))
+        })
+        .cloned()
+}
+
+pub fn window_opened_by(
+    umbriel: &impl Umbriel,
+    sending: Sending,
+    names_it_may_use: &[String],
+) -> Result<Opened, String> {
+    let ids_before: Option<Vec<String>> = umbriel
+        .desktop()
+        .windows()
+        .ok()
+        .map(|windows| windows.iter().map(|window| window.id.clone()).collect());
+    send_or_explain(umbriel, sending)?;
+    let Some(ids_before) = ids_before else {
+        return Ok(Opened::NotChecked);
+    };
+    let new_windows = |desktop: &Desktop| windows_not_among(desktop, &ids_before);
+    desktop_once_settled(umbriel, OPENING_WAIT, |desktop| {
+        !new_windows(desktop).is_empty()
+    });
+    let desktop = desktop_once_settled(umbriel, RECOGNITION_WAIT, |desktop| {
+        let windows = new_windows(desktop);
+        windows.is_empty() || window_of_an_app_named(&windows, names_it_may_use).is_some()
+    });
+    let windows = new_windows(&desktop);
+    Ok(match window_of_an_app_named(&windows, names_it_may_use) {
+        Some(window) => Opened::Recognised(window),
+        None if windows.is_empty() => Opened::Nothing {
+            waited_seconds: OPENING_WAIT.as_secs(),
+        },
+        None => Opened::Unrecognised(windows),
+    })
+}
+
 fn checked_answer(umbriel: &impl Umbriel, expectation: &Expectation) -> Result<String, String> {
     let desktop = desktop_once_settled(umbriel, expectation.wait(), |desktop| {
         expectation.met(desktop) || expectation.answered_instead(desktop).is_some()
@@ -749,6 +864,63 @@ fn checked_answer(umbriel: &impl Umbriel, expectation: &Expectation) -> Result<S
     } else {
         Err(expectation.no_effect(&desktop))
     }
+}
+
+fn output_under_the_pointer(desktop: &Desktop) -> Option<&str> {
+    desktop
+        .outputs()
+        .ok()?
+        .iter()
+        .find(|output| output.focused)
+        .map(|output| output.name.as_str())
+}
+
+fn bring_the_pointer_to_the_window(
+    umbriel: &impl Umbriel,
+    before: &Desktop,
+    window_id: &str,
+) -> Result<Option<String>, String> {
+    let window_output = window(before, window_id).and_then(|window| window.output.as_deref());
+    let (Some(window_output), Some(pointer_output)) =
+        (window_output, output_under_the_pointer(before))
+    else {
+        return Ok(None);
+    };
+    if window_output == pointer_output {
+        return Ok(None);
+    }
+    let warp = CompositorAction::on_window("window-focus-warp", Some(window_id));
+    send_or_explain(umbriel, Sending::Typed(&warp))?;
+    let arrived = |desktop: &Desktop| output_under_the_pointer(desktop) == Some(window_output);
+    if !arrived(&desktop_once_settled(umbriel, ACTION_WAIT, arrived)) {
+        return Err(format!(
+            "unchanged: Umbriel would act on {pointer_output}, where the pointer is, and the \
+             pointer could not be moved to {} on {window_output}",
+            window_name(before, window_id)
+        ));
+    }
+    Ok(Some(format!(
+        " (the pointer was moved from {pointer_output} onto the window first, because Umbriel \
+         acts on the monitor under the pointer)"
+    )))
+}
+
+fn checked_on_the_windows_output(
+    umbriel: &impl Umbriel,
+    before: &Desktop,
+    expectation: &Expectation,
+    sending: Sending,
+) -> Result<String, String> {
+    let pointer_note = match expectation.window_found_by() {
+        WindowFoundBy::PointersOutput(window_id) => {
+            bring_the_pointer_to_the_window(umbriel, before, window_id)?.unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    send_or_explain(umbriel, sending)
+        .and_then(|()| checked_answer(umbriel, expectation))
+        .map(|answer| format!("{answer}{pointer_note}"))
+        .map_err(|refusal| format!("{refusal}{pointer_note}"))
 }
 
 fn focus_answer(
@@ -821,8 +993,7 @@ pub fn perform(umbriel: &impl Umbriel, request: Request) -> Result<String, Strin
             if let Some(nothing_to_do) = expectation.already(&desktop) {
                 return Ok(nothing_to_do);
             }
-            send_or_explain(umbriel, Sending::Typed(&action))?;
-            checked_answer(umbriel, &expectation)
+            checked_on_the_windows_output(umbriel, &desktop, &expectation, Sending::Typed(&action))
         }
     }
 }
@@ -836,13 +1007,19 @@ pub fn perform_raw(umbriel: &impl Umbriel, action: &str) -> Result<String, Strin
         Some(Ok(Plan::Focusing { focus, .. })) => {
             focus_answer(umbriel, &desktop, &focus, Sending::AsWritten(action))
         }
-        Some(Ok(Plan::Checked { expectation, .. })) => {
-            send_or_explain(umbriel, Sending::AsWritten(action))?;
-            checked_answer(umbriel, &expectation)
+        Some(Ok(Plan::Checked {
+            action: planned_action,
+            expectation,
+        })) => {
+            let sending = match expectation.window_found_by() {
+                WindowFoundBy::IdInThePlannedAction => Sending::Typed(&planned_action),
+                _ => Sending::AsWritten(action),
+            };
+            checked_on_the_windows_output(umbriel, &desktop, &expectation, sending)
         }
         Some(Ok(Plan::Unverifiable { .. }))
         | Some(Err(Unplanned::NoFocusedWindow | Unplanned::FocusUnreadable(_)))
-        | None => what_changed_after(umbriel, desktop, action),
+        | None => what_changed_on_the_windows_output(umbriel, desktop, action),
     }
 }
 
@@ -874,6 +1051,37 @@ fn what_changed(before: &Desktop, after: &Desktop) -> Vec<&'static str> {
     changed
 }
 
+fn resizes_the_window_on_the_pointers_output(action: &str) -> bool {
+    crate::actions::words_for_command_line(action)
+        .ok()
+        .and_then(|words| words.first().cloned())
+        .is_some_and(|name| {
+            STARTS_OF_OTHER_RESIZING_ACTIONS
+                .iter()
+                .any(|start| name.starts_with(start))
+        })
+}
+
+fn what_changed_on_the_windows_output(
+    umbriel: &impl Umbriel,
+    before: Desktop,
+    action: &str,
+) -> Result<String, String> {
+    let focused = resizes_the_window_on_the_pointers_output(action)
+        .then(|| before.focused_window().ok().flatten())
+        .flatten();
+    let pointer_note = match focused {
+        Some(window) => bring_the_pointer_to_the_window(umbriel, &before, &window.id)?,
+        None => None,
+    };
+    match pointer_note {
+        Some(note) => what_changed_after(umbriel, umbriel.desktop(), action)
+            .map(|answer| format!("{answer}{note}"))
+            .map_err(|refusal| format!("{refusal}{note}")),
+        None => what_changed_after(umbriel, before, action),
+    }
+}
+
 fn what_changed_after(
     umbriel: &impl Umbriel,
     before: Desktop,
@@ -899,7 +1107,9 @@ fn what_changed_after(
 #[cfg(test)]
 mod tests {
     mod through_the_interface {
-        use super::super::{Request, ResizeEdge, Sending, Umbriel, perform, perform_raw};
+        use super::super::{
+            Opened, Request, ResizeEdge, Sending, Umbriel, perform, perform_raw, window_opened_by,
+        };
         use crate::desktop::Desktop;
         use crate::seat::SessionLock;
         use serde_json::{Value, json};
@@ -1036,6 +1246,51 @@ mod tests {
             Request::Focus {
                 window_id: " b ".to_owned(),
                 warp_pointer,
+            }
+        }
+
+        fn windows_open(apps: &[(&str, &str)]) -> Listings {
+            let windows: Vec<Value> = apps
+                .iter()
+                .map(|(id, app_id)| json!({"id": id, "app_id": app_id, "title": "x"}))
+                .collect();
+            vec![("windows", json!(windows))]
+        }
+
+        fn ids_after_starting_firefox(umbriel: &ScriptedUmbriel) -> String {
+            let sending = Sending::AsWritten("spawn firefox");
+            match window_opened_by(umbriel, sending, &["Firefox".to_owned()]).unwrap() {
+                Opened::Recognised(window) => format!("its window {}", window.id),
+                Opened::Unrecognised(windows) => {
+                    let ids: Vec<&str> = windows.iter().map(|window| window.id.as_str()).collect();
+                    format!("perhaps {}", ids.join(" "))
+                }
+                Opened::Nothing { waited_seconds } => format!("nothing in {waited_seconds}"),
+                Opened::NotChecked => "not checked".to_owned(),
+            }
+        }
+
+        #[test]
+        fn a_program_is_answered_with_the_window_it_opened() {
+            let before = windows_open(&[("a", "firefox")]);
+            let unrelated = windows_open(&[("a", "firefox"), ("b", "mpv")]);
+            let both = windows_open(&[("a", "firefox"), ("b", "mpv"), ("c", "firefox")]);
+
+            for (desktops, expected) in [
+                (
+                    vec![before.clone(), before.clone(), both.clone()],
+                    "its window c",
+                ),
+                (
+                    vec![before.clone(), unrelated.clone(), both],
+                    "its window c",
+                ),
+                (vec![before.clone(), unrelated], "perhaps b"),
+                (vec![before], "nothing in 5"),
+            ] {
+                let umbriel = ScriptedUmbriel::replaying(desktops);
+                assert_eq!(ids_after_starting_firefox(&umbriel), expected);
+                assert_eq!(umbriel.sent(), ["spawn firefox"]);
             }
         }
 
@@ -1191,6 +1446,136 @@ mod tests {
             );
         }
 
+        fn with_the_pointer_on(pointer_output: &str, mut listings: Listings) -> Listings {
+            listings.push((
+                "outputs",
+                json!([
+                    {"name": "DP-1", "enabled": true, "focused": pointer_output == "DP-1"},
+                    {"name": "HDMI-A-1", "enabled": true, "focused": pointer_output == "HDMI-A-1"}
+                ]),
+            ));
+            listings
+        }
+
+        fn fullscreen() -> Listings {
+            let mut covering = window("DP-1:2", false, 800);
+            covering["fullscreen"] = json!(true);
+            desktop_with(vec![covering], "DP-1:2", "dwindle")
+        }
+
+        #[test]
+        fn fullscreen_and_resize_bring_the_pointer_to_the_windows_output_first() {
+            let wider = desktop_with(vec![window("DP-1:2", false, 900)], "DP-1:2", "dwindle");
+            for (text, changed, answer) in [
+                (
+                    "window-toggle-fullscreen",
+                    fullscreen(),
+                    "toggled: window a (kitty, \"shell\") is now fullscreen",
+                ),
+                (
+                    "window-modify-width-right 0.1",
+                    wider,
+                    "resized: window a (kitty, \"shell\") is now 900x600 (was 800x600)",
+                ),
+            ] {
+                let elsewhere = || {
+                    ScriptedUmbriel::replaying(vec![
+                        with_the_pointer_on("HDMI-A-1", start()),
+                        with_the_pointer_on("DP-1", start()),
+                        with_the_pointer_on("DP-1", changed.clone()),
+                    ])
+                };
+                let already_there = ScriptedUmbriel::replaying(vec![
+                    with_the_pointer_on("DP-1", start()),
+                    with_the_pointer_on("DP-1", changed.clone()),
+                ]);
+                let from_the_tool = elsewhere();
+                let from_run_action = elsewhere();
+                let moved_answer = format!(
+                    "{answer} (the pointer was moved from HDMI-A-1 onto the window first, because \
+                     Umbriel acts on the monitor under the pointer)"
+                );
+
+                assert_eq!(
+                    perform(&from_the_tool, Request::from_text(text).unwrap()),
+                    Ok(moved_answer.clone())
+                );
+                assert_eq!(perform_raw(&from_run_action, text), Ok(moved_answer));
+                assert_eq!(perform_raw(&already_there, text), Ok(answer.to_owned()));
+                assert_eq!(from_the_tool.sent().len(), 2);
+                assert!(from_the_tool.sent()[0].starts_with("window-focus-warp"));
+                assert_eq!(from_run_action.sent()[1], text);
+                assert_eq!(already_there.sent(), [text]);
+            }
+        }
+
+        #[test]
+        fn nothing_is_toggled_when_the_pointer_stays_on_the_other_output() {
+            let umbriel =
+                ScriptedUmbriel::replaying(vec![with_the_pointer_on("HDMI-A-1", start())]);
+
+            let refusal =
+                perform(&umbriel, Request::ToggleFullscreen { window_id: None }).unwrap_err();
+
+            assert!(refusal.contains("could not be moved"), "{refusal}");
+            assert_eq!(umbriel.sent().len(), 1);
+        }
+
+        #[test]
+        fn every_resizing_action_brings_the_pointer_to_the_windows_output_first() {
+            let wider = desktop_with(vec![window("DP-1:2", false, 900)], "DP-1:2", "dwindle");
+            for text in [
+                "window-set-primary-extent 0.7",
+                "window-cycle-secondary-extent",
+                "window-modify-primary-extent:0.1",
+                "window-toggle-maximize",
+            ] {
+                let umbriel = ScriptedUmbriel::replaying(vec![
+                    with_the_pointer_on("HDMI-A-1", start()),
+                    with_the_pointer_on("DP-1", start()),
+                    with_the_pointer_on("DP-1", start()),
+                    with_the_pointer_on("DP-1", wider.clone()),
+                ]);
+
+                let answer = perform_raw(&umbriel, text).unwrap();
+
+                assert!(
+                    answer.starts_with(&format!(
+                        "sent {text}: windows changed (the pointer was moved from HDMI-A-1"
+                    )),
+                    "{answer}"
+                );
+                assert!(umbriel.sent()[0].starts_with("window-focus-warp"));
+                assert_eq!(umbriel.sent()[1..], [text]);
+            }
+        }
+
+        #[test]
+        fn a_floating_toggle_names_the_focused_window_so_the_pointer_can_stay() {
+            let floating = || {
+                ScriptedUmbriel::replaying(vec![
+                    with_the_pointer_on("HDMI-A-1", start()),
+                    with_the_pointer_on(
+                        "HDMI-A-1",
+                        desktop_with(vec![window("DP-1:2", true, 800)], "DP-1:2", "dwindle"),
+                    ),
+                ])
+            };
+            let from_the_tool = floating();
+            let from_run_action = floating();
+
+            perform(&from_the_tool, Request::ToggleFloating { window_id: None }).unwrap();
+            perform_raw(&from_run_action, "window-toggle-floating").unwrap();
+
+            assert_eq!(from_the_tool.sent().len(), 1);
+            assert!(
+                from_the_tool.sent()[0].ends_with(" a"),
+                "{:?}",
+                from_the_tool.sent()
+            );
+            assert_eq!(from_run_action.sent(), from_the_tool.sent());
+        }
+
         #[test]
         fn a_layout_change_with_no_effect_names_the_layout_still_in_use() {
             let umbriel = ScriptedUmbriel::replaying(vec![start()]);
@@ -1287,6 +1672,18 @@ mod tests {
             );
             assert_eq!(
                 perform(&stuck, close()),
+                Err(
+                    "unchanged: window a (kitty, \"shell\") is still open after 3 s; it may be \
+                     asking something inside its window, such as whether to save, so take a \
+                     screenshot of it"
+                        .to_owned()
+                )
+            );
+            assert_eq!(
+                perform(
+                    &ScriptedUmbriel::replaying(vec![start()]),
+                    Request::Kill { window_id: None }
+                ),
                 Err("unchanged: window a (kitty, \"shell\") is still open after 3 s".to_owned())
             );
             assert!(stuck.elapsed.get() >= Duration::from_secs(3));

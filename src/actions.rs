@@ -108,6 +108,22 @@ impl CompositorAction {
     }
 }
 
+pub fn quoted_for_the_shell(word: &str) -> String {
+    let needs_no_quotes = !word.is_empty()
+        && word
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_-./=:,@+%".contains(character));
+    if needs_no_quotes {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+pub fn file_name_of(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
 pub fn split_words(text: &str) -> Result<Vec<String>> {
     let mut words = Vec::new();
     let mut current = String::new();

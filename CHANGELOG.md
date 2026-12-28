@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.6.1 (unreleased)
+
+### Added
+
+- `launch_app` takes `url`, and opens an `http` or `https` address in the browser `command`
+  names, or in your default browser when `command` is left out.
+- `launch_app`, and `run_action` with `spawn`, wait up to 5 seconds for the program's window and
+  report it with its id, or say that none appeared.
+- `umbriel_info` reports the running umbriel-mcp version as `umbriel_mcp_version`.
+- `umbriel-mcp doctor` names copies still running from before the program was last replaced, so
+  you know which agents to restart. It also says when pi would ask you in the chat because its
+  approval dialog is missing or outdated, or the server has another name in pi.
+- `umbriel-mcp install pi --only-extension` installs or refreshes pi's approval dialog without
+  touching how the server is registered.
+- In pi, "what should I capture?" opens a pi dialog for screenshots and recordings, including how
+  long to record.
+
+### Changed
+
+- Opening an installed app by name no longer asks you first, and neither does opening an `http`
+  or `https` address in a browser. umbriel-mcp starts the app with the command from its own menu
+  entry, not one the model wrote. Terminals, apps that run inside a terminal, launchers such as
+  rofi, extra arguments, files, other kinds of address and any other command still ask.
+- When several installed apps share the name, `launch_app` opens nothing and lists them.
+- `close_window` that leaves the window open says the app may be asking something inside it, which
+  Umbriel cannot report, and suggests a screenshot.
+- `umbriel-mcp update` refreshes pi's approval dialog when it is installed, keeping an edited copy
+  as a backup, and says when it is missing. This works from 0.6.1 on: after updating from 0.6.0 or
+  older, run `umbriel-mcp install pi --only-extension` once. With `sudo` it only tells you how.
+
+### Fixed
+
+- `toggle_fullscreen` and `resize_window`, and the same actions through `run_action`, act on the
+  focused window when the pointer is on another monitor. Umbriel applies them to the monitor
+  under the pointer, so the pointer is moved onto the window first and the answer says so. This covers
+  the other resizing actions of `run_action` too, such as `window-set-primary-extent` and
+  `window-toggle-maximize`.
+- `toggle_floating` without a window id acts on the focused window wherever the pointer is.
+- Text with a dash in it, such as a long file name, is found when the dash sits low on the line
+  or was not read.
+- The `set_keybind` description no longer suggests `spawn:kitty` on every Umbriel version.
+
 ## 0.6.0 (2026-12-28)
 
 ### Added

@@ -556,6 +556,10 @@ impl McpProcess {
                 search_path_starting_with(logind_without_a_session()),
             )
             .env("XDG_CONFIG_HOME", scratch_directory("no-user-config"))
+            .env("XDG_CONFIG_DIRS", scratch_directory("no-shared-config"))
+            .env("XDG_DATA_HOME", scratch_directory("no-user-apps"))
+            .env("XDG_DATA_DIRS", scratch_directory("no-shared-apps"))
+            .env("XDG_CURRENT_DESKTOP", "umbriel")
             .envs(environment.iter().copied())
             .env("UMBRIEL_SOCKET", socket_path);
         Self::spawn(command, capabilities, approval_reply)

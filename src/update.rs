@@ -366,7 +366,12 @@ fn update(check_only: bool) -> Result<String> {
     };
     let current = env!("CARGO_PKG_VERSION");
     if release.version <= current_version() {
-        return Ok(format!("umbriel-mcp {current} is up to date."));
+        let report = format!("umbriel-mcp {current} is up to date.");
+        return Ok(if check_only {
+            report
+        } else {
+            with_the_pi_dialog_refreshed(report, &executable)
+        });
     }
     let newer = dotted(release.version);
     let installation = classify(&executable);
@@ -390,11 +395,19 @@ fn update(check_only: bool) -> Result<String> {
     let binary = download_verified(&release, &sums, &work.0)?;
     confirm_it_runs(&binary, &release)?;
     replace(&executable, &binary)?;
-    Ok(format!(
+    let report = format!(
         "Updated {} from {current} to {newer}. Restart your harness, or start a new session, so \
          it uses the new version.",
         executable.display()
-    ))
+    );
+    Ok(with_the_pi_dialog_refreshed(report, &executable))
+}
+
+fn with_the_pi_dialog_refreshed(report: String, executable: &Path) -> String {
+    match crate::pi_dialog::refresh_or_advise(executable) {
+        Some(about_the_dialog) => format!("{report}\n{about_the_dialog}"),
+        None => report,
+    }
 }
 
 pub fn run(check_only: bool) -> ExitCode {

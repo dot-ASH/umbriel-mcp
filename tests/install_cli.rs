@@ -427,6 +427,24 @@ fn no_extension_registers_pi_without_the_dialog() {
 }
 
 #[test]
+fn only_extension_installs_the_dialog_without_touching_the_registration() {
+    let programs = scratch_directory("pi-bin");
+    let home = scratch_directory("pi-home");
+    let record = install_recording_program(&programs, "pi", 0);
+
+    let output = run_install(&["pi", "--only-extension"], &programs, &home);
+    let elsewhere = run_install(&["zed", "--only-extension"], &programs, &home);
+
+    assert!(output.status.success());
+    assert_eq!(
+        std::fs::read_to_string(pi_extension(&home)).unwrap(),
+        PI_EXTENSION
+    );
+    assert!(!record.exists());
+    assert!(!elsewhere.status.success());
+}
+
+#[test]
 fn a_failed_pi_registration_installs_no_dialog() {
     let programs = scratch_directory("pi-bin");
     let home = scratch_directory("pi-home");

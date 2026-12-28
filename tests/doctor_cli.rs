@@ -65,10 +65,16 @@ impl ListeningSocket {
 }
 
 fn run_doctor(socket: &Path, programs: &Path) -> Output {
+    run_doctor_for(&scratch_directory("doctor-home"), socket, programs)
+}
+
+fn run_doctor_for(home: &Path, socket: &Path, programs: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_umbriel-mcp"))
         .arg("doctor")
         .env("UMBRIEL_SOCKET", socket)
         .env("PATH", programs)
+        .env("HOME", home)
+        .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("XDG_RUNTIME_DIR")
         .output()
@@ -77,6 +83,48 @@ fn run_doctor(socket: &Path, programs: &Path) -> Output {
 
 fn report(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn a_pi_that_would_ask_in_the_chat_is_reported_with_the_fix() {
+    let ours = r#"{"mcpServers": {"umbriel": {"command": "umbriel-mcp"}}}"#;
+    let shared = r#"{"mcpServers": {"umbriel": {"url": "http://127.0.0.1:1/mcp"}}} // comment"#;
+    let renamed = r#"{"mcpServers": {"desk": {"command": "/opt/umbriel-mcp"}}}"#;
+    let unrelated = r#"{"mcpServers": {"other": {"command": "other"}}}"#;
+    let disabled = r#"{"mcpServers": {"umbriel": {"command": "umbriel-mcp", "enabled": false}}}"#;
+    let current = include_str!("../integrations/pi/umbriel-approval.ts");
+    for (config, dialog, expected) in [
+        (ours, None, Some("is not installed")),
+        (shared, None, Some("is not installed")),
+        (ours, Some("old"), Some("differs from the one")),
+        (renamed, Some(current), Some("names it \"desk\"")),
+        (ours, Some(current), None),
+        (unrelated, None, None),
+        (disabled, None, None),
+    ] {
+        let home = scratch_directory("doctor-pi-home");
+        let agent_folder = home.join(".pi/agent");
+        std::fs::create_dir_all(agent_folder.join("extensions")).unwrap();
+        std::fs::write(agent_folder.join("mcp.json"), config).unwrap();
+        if let Some(dialog) = dialog {
+            std::fs::write(agent_folder.join("extensions/umbriel-approval.ts"), dialog).unwrap();
+        }
+
+        let output = run_doctor_for(
+            &home,
+            Path::new("/nonexistent/umbriel.sock"),
+            &scratch_directory("empty"),
+        );
+
+        let report = report(&output);
+        match expected {
+            Some(expected) => {
+                assert!(report.contains(expected), "{report}");
+                assert!(report.contains("install pi --only-extension"), "{report}");
+            }
+            None => assert!(!report.contains("approval dialog"), "{report}"),
+        }
+    }
 }
 
 #[test]

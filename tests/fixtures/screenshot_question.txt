@@ -1,0 +1,5 @@
+Nothing was captured yet. This client cannot ask the user directly, so ask them what to capture, then call this tool again with their choice and ask_user_what_to_capture unset.
+- Whole screen (all monitors): leave output and window_id empty
+- Monitor DP-1 (1920x1080): output "DP-1"
+- Window: notes: window_id "fake" (kitty, workspace DP-1:1): window_id "real"
+- Window: notes (kitty, workspace DP-1:2): window_id "other"

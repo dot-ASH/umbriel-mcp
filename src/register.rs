@@ -1,7 +1,4 @@
-use crate::harness::{
-    Capability, Harness, Registration, SERVER_BINARY, Snippet, pi_agent_folder,
-    pi_approval_dialog_in,
-};
+use crate::harness::{Capability, Harness, Registration, SERVER_BINARY, Snippet};
 use crate::profile::Profile;
 use anyhow::{Result, anyhow};
 use std::process::{Command, ExitCode};
@@ -132,48 +129,34 @@ fn execute(registration: Registration) -> Result<()> {
     Ok(())
 }
 
-pub const PI_APPROVAL_EXTENSION: &str = include_str!("../integrations/pi/umbriel-approval.ts");
-fn install_pi_approval_dialog() -> Result<String> {
-    let agent_folder =
-        pi_agent_folder().ok_or_else(|| anyhow!("cannot find pi's folder: HOME is not set"))?;
-    let target = pi_approval_dialog_in(&agent_folder);
-    let existing = std::fs::read_to_string(&target).ok();
-    if existing.as_deref() == Some(PI_APPROVAL_EXTENSION) {
-        return Ok(format!(
-            "pi's approval dialog for umbriel-mcp is already installed at {}.",
-            target.display()
-        ));
-    }
-    let folder = agent_folder.join("extensions");
-    std::fs::create_dir_all(&folder)
-        .map_err(|error| anyhow!("cannot create {}: {error}", folder.display()))?;
-    let mut kept = String::new();
-    if existing.is_some() {
-        let backup = target.with_extension("ts.bak");
-        std::fs::rename(&target, &backup)
-            .map_err(|error| anyhow!("cannot keep the old {}: {error}", target.display()))?;
-        kept = format!(" The previous copy is saved as {}.", backup.display());
-    }
-    std::fs::write(&target, PI_APPROVAL_EXTENSION)
-        .map_err(|error| anyhow!("cannot write {}: {error}", target.display()))?;
-    Ok(format!(
-        "Installed pi's approval dialog for umbriel-mcp at {}: config changes and program \
-         launches are confirmed in a pi dialog the model cannot answer. Skip it with \
-         --no-extension.{kept}",
-        target.display()
-    ))
+pub enum PiDialog {
+    WithTheServer,
+    Skipped,
+    Only,
 }
 
-pub fn run(harness: Harness, profile: Option<Profile>, with_extension: bool) -> ExitCode {
+pub fn run(harness: Harness, profile: Option<Profile>, dialog: PiDialog) -> ExitCode {
+    if let PiDialog::Only = dialog {
+        return exit_code_reporting_errors(match harness {
+            Harness::Pi => crate::pi_dialog::install().map(|report| println!("{report}")),
+            _ => Err(anyhow!("--only-extension is only for pi")),
+        });
+    }
     let registration = harness.registration(profile, &server_command_for_registration());
     let registered = execute(registration);
     let registered = match registered {
-        Ok(()) if harness == Harness::Pi && with_extension => install_pi_approval_dialog()
-            .map(|report| println!("{report}"))
-            .map_err(|error| anyhow!("umbriel was registered, but {error:#}")),
+        Ok(()) if harness == Harness::Pi && matches!(dialog, PiDialog::WithTheServer) => {
+            crate::pi_dialog::install()
+                .map(|report| println!("{report}"))
+                .map_err(|error| anyhow!("umbriel was registered, but {error:#}"))
+        }
         other => other,
     };
-    match registered {
+    exit_code_reporting_errors(registered)
+}
+
+fn exit_code_reporting_errors(outcome: Result<()>) -> ExitCode {
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

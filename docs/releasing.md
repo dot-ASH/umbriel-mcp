@@ -43,6 +43,7 @@ step 5 fills in the new ones.
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
+node --test tests/pi_approval_dialog.test.mjs
 cargo publish --dry-run --allow-dirty --target-dir target/publish
 mcp-publisher validate server.json
 ```

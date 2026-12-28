@@ -1,3 +1,4 @@
+use crate::harness::SERVER_BINARY;
 use crate::{ipc, wayland_pointer};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -459,9 +460,43 @@ fn gather_facts() -> Facts {
     }
 }
 
+fn outdated_copies_in(processes: &Path) -> Vec<u32> {
+    let replaced_executable = format!("{SERVER_BINARY} (deleted)");
+    let mut outdated: Vec<u32> = std::fs::read_dir(processes)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|process| {
+            let process_id = process.file_name().to_str()?.parse().ok()?;
+            let executable = std::fs::read_link(process.path().join("exe")).ok()?;
+            (executable.file_name()? == replaced_executable.as_str()).then_some(process_id)
+        })
+        .collect();
+    outdated.sort_unstable();
+    outdated
+}
+
+fn restart_advice(outdated_copies: &[u32]) -> Option<String> {
+    if outdated_copies.is_empty() {
+        return None;
+    }
+    let process_ids: Vec<String> = outdated_copies.iter().map(u32::to_string).collect();
+    Some(format!(
+        "Still running from before umbriel-mcp was last replaced: process {}. Restart the agents \
+         that use them to get the installed version.",
+        process_ids.join(", ")
+    ))
+}
+
 pub fn run() -> ExitCode {
     let checks = diagnose(&gather_facts());
     print!("{}", render(&checks));
+    if let Some(advice) = restart_advice(&outdated_copies_in(Path::new("/proc"))) {
+        println!("\n{advice}");
+    }
+    if let Some(advice) = crate::pi_dialog::advice() {
+        println!("\n{advice}");
+    }
     println!("\n{}", crate::update::notice());
     if all_ready(&checks) {
         ExitCode::SUCCESS
@@ -474,8 +509,33 @@ pub fn run() -> ExitCode {
 mod tests {
     use super::{
         Check, Distribution, Facts, Outcome, ProtocolGlobals, all_ready, diagnose,
-        parse_distribution, parse_tesseract_languages, render,
+        outdated_copies_in, parse_distribution, parse_tesseract_languages, render, restart_advice,
     };
+
+    #[test]
+    fn copies_whose_program_file_was_replaced_are_named_with_what_to_do() {
+        let processes =
+            std::env::temp_dir().join(format!("umbriel-mcp-doctor-{}", std::process::id()));
+        std::fs::create_dir(&processes).unwrap();
+        for (process_id, executable) in [
+            ("663", "/usr/bin/umbriel-mcp (deleted)"),
+            ("80", "/home/me/.local/bin/umbriel-mcp (deleted)"),
+            ("81", "/usr/bin/umbriel-mcp"),
+            ("82", "/usr/bin/kitty (deleted)"),
+            ("self", "/usr/bin/umbriel-mcp (deleted)"),
+        ] {
+            let process = processes.join(process_id);
+            std::fs::create_dir(&process).unwrap();
+            std::os::unix::fs::symlink(executable, process.join("exe")).unwrap();
+        }
+
+        let outdated = outdated_copies_in(&processes);
+        std::fs::remove_dir_all(&processes).unwrap();
+
+        assert_eq!(outdated, [80, 663]);
+        assert!(restart_advice(&outdated).unwrap().contains("80, 663"));
+        assert_eq!(restart_advice(&[]), None);
+    }
 
     fn healthy_facts() -> Facts {
         Facts {

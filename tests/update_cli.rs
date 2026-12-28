@@ -161,6 +161,33 @@ impl Drop for WritableOnDrop {
 }
 
 fn run_update(executable: &Path, release: &FakeRelease, arguments: &[&str], path: &str) -> Output {
+    run_update_for(
+        &scratch_directory("update-home"),
+        executable,
+        release,
+        arguments,
+        path,
+    )
+}
+
+fn run_update_for(
+    home: &Path,
+    executable: &Path,
+    release: &FakeRelease,
+    arguments: &[&str],
+    path: &str,
+) -> Output {
+    run_update_with(home, executable, release, arguments, path, &[])
+}
+
+fn run_update_with(
+    home: &Path,
+    executable: &Path,
+    release: &FakeRelease,
+    arguments: &[&str],
+    path: &str,
+    variables: &[(&str, &str)],
+) -> Output {
     for _ in 0..100 {
         let attempt = Command::new(executable)
             .arg("update")
@@ -168,6 +195,10 @@ fn run_update(executable: &Path, release: &FakeRelease, arguments: &[&str], path
             .env("UMBRIEL_MCP_RELEASES", release.url())
             .env("UMBRIEL_MCP_RELEASE_KEY", &release.public_key)
             .env("PATH", path)
+            .env("HOME", home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("SUDO_USER")
+            .envs(variables.iter().copied())
             .output();
         match attempt {
             Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -229,6 +260,103 @@ fn the_current_version_is_left_alone() {
     assert!(output.status.success());
     assert!(text(&output).contains("is up to date"), "{}", text(&output));
     assert!(is_original(&executable));
+}
+
+fn home_with_pi(dialog: Option<&str>) -> (PathBuf, PathBuf) {
+    let home = scratch_directory("pi-update-home");
+    let extensions = home.join(".pi/agent/extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    std::fs::write(
+        home.join(".pi/agent/mcp.json"),
+        r#"{"mcpServers": {"umbriel": {"command": "umbriel-mcp"}}}"#,
+    )
+    .unwrap();
+    let file = extensions.join("umbriel-approval.ts");
+    if let Some(dialog) = dialog {
+        std::fs::write(&file, dialog).unwrap();
+    }
+    (home, file)
+}
+
+#[test]
+fn updating_refreshes_an_installed_pi_dialog_with_the_new_binary() {
+    let new_binary = "#!/bin/sh\ncase \"$*\" in\n  --version) echo 'umbriel-mcp 99.0.0' ;;\n  'install pi --only-extension') echo 'new dialog installed' ;;\nesac\n";
+    let release = FakeRelease::publish("99.0.0", new_binary, false);
+    let executable = installed_copy(&scratch_directory("refresh"));
+    let (home, _) = home_with_pi(Some("old dialog"));
+
+    let output = run_update_for(&home, &executable, &release, &[], SYSTEM_PATH);
+
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("new dialog installed"),
+        "{}",
+        text(&output)
+    );
+}
+
+#[test]
+fn updating_with_sudo_leaves_the_pi_dialog_and_says_how_to_refresh_it() {
+    let release = FakeRelease::publish("99.0.0", &fake_binary("99.0.0"), false);
+    let (users_home, dialog) = home_with_pi(Some("old dialog"));
+    let roots_home = scratch_directory("root-home");
+    for home in [&users_home, &roots_home] {
+        let executable = installed_copy(&scratch_directory("refresh-sudo"));
+
+        let output = run_update_with(
+            home,
+            &executable,
+            &release,
+            &[],
+            SYSTEM_PATH,
+            &[("SUDO_USER", "someone")],
+        );
+
+        assert!(output.status.success(), "{}", text(&output));
+        assert!(
+            text(&output).contains("`umbriel-mcp install pi --only-extension` without sudo"),
+            "{}",
+            text(&output)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(dialog).unwrap(), "old dialog");
+}
+
+#[test]
+fn an_up_to_date_binary_still_refreshes_an_old_pi_dialog_but_never_adds_a_missing_one() {
+    let version = env!("CARGO_PKG_VERSION");
+    let release = FakeRelease::publish(version, &fake_binary(version), false);
+    let executable = installed_copy(&scratch_directory("refresh-same"));
+    let (outdated_home, outdated) = home_with_pi(Some("old dialog"));
+    let (missing_home, missing) = home_with_pi(None);
+
+    let checked = run_update_for(
+        &outdated_home,
+        &executable,
+        &release,
+        &["--check"],
+        SYSTEM_PATH,
+    );
+    assert!(checked.status.success(), "{}", text(&checked));
+    assert_eq!(std::fs::read_to_string(&outdated).unwrap(), "old dialog");
+
+    run_update_for(&outdated_home, &executable, &release, &[], SYSTEM_PATH);
+    let told = run_update_for(&missing_home, &executable, &release, &[], SYSTEM_PATH);
+
+    assert_eq!(
+        std::fs::read_to_string(&outdated).unwrap(),
+        include_str!("../integrations/pi/umbriel-approval.ts")
+    );
+    assert_eq!(
+        std::fs::read_to_string(outdated.with_extension("ts.bak")).unwrap(),
+        "old dialog"
+    );
+    assert!(!missing.exists());
+    assert!(
+        text(&told).contains("install pi --only-extension"),
+        "{}",
+        text(&told)
+    );
 }
 
 #[test]
@@ -344,6 +472,7 @@ fn run_installer(release: &FakeRelease, home: &Path, extra_path: Option<&Path>) 
         .env("UMBRIEL_MCP_RELEASES", release.url())
         .env("UMBRIEL_MCP_RELEASE_KEY", &release.public_key)
         .env("HOME", home)
+        .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("UMBRIEL_MCP_INSTALL_DIR")
         .env("PATH", path)
         .output()
@@ -519,6 +648,8 @@ fn update_installing_from(
             .env("UMBRIEL_MCP_RELEASES", &server.base)
             .env("UMBRIEL_MCP_RELEASE_KEY", &release.public_key)
             .env("PATH", SYSTEM_PATH)
+            .env("HOME", scratch_directory("update-home"))
+            .env_remove("PI_CODING_AGENT_DIR")
             .output()
         {
             Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {

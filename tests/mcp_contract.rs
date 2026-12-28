@@ -928,6 +928,7 @@ fn umbriel_info_reports_version_and_live_state() {
     let info: Value =
         serde_json::from_str(&text_content(&server.call_tool("umbriel_info", json!({})))).unwrap();
 
+    assert_eq!(info["umbriel_mcp_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(info["installed_version"], "umbriel 9.9.9 (fake)");
     assert_eq!(info["keyboard_layouts"]["names"][1], "Bangla");
     assert!(
@@ -3584,6 +3585,127 @@ fn start_launcher(approval_reply: Option<Value>) -> (FakeUmbriel, McpProcess) {
     };
     let server = McpProcess::start_as_client(&fake.path, &[], &[], capabilities, approval_reply);
     (fake, server)
+}
+
+fn menu_with_a_browser_and_a_terminal() -> std::path::PathBuf {
+    let data_folder = support::scratch_directory("menu");
+    let applications = data_folder.join("applications");
+    std::fs::create_dir_all(&applications).unwrap();
+    for (id, entry) in [
+        (
+            "firefox",
+            "Name=Firefox\nExec=/usr/lib/firefox/firefox %u\nCategories=WebBrowser;\nMimeType=x-scheme-handler/https;",
+        ),
+        (
+            "kitty",
+            "Name=kitty\nExec=kitty\nCategories=System;TerminalEmulator;",
+        ),
+    ] {
+        std::fs::write(
+            applications.join(format!("{id}.desktop")),
+            format!("[Desktop Entry]\nType=Application\n{entry}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        applications.join("mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/https=firefox.desktop\n",
+    )
+    .unwrap();
+    data_folder
+}
+
+fn start_with_installed_apps(profile: &str) -> (FakeUmbriel, McpProcess) {
+    let menu = menu_with_a_browser_and_a_terminal();
+    let fake = FakeUmbriel::start(canned_replies());
+    let server = McpProcess::start_as_client(
+        &fake.path,
+        &["--profile", profile],
+        &[("XDG_DATA_DIRS", menu.as_os_str())],
+        json!({"elicitation": {}}),
+        Some(json!({"action": "decline"})),
+    );
+    (fake, server)
+}
+
+#[test]
+fn an_installed_app_opens_without_asking_and_its_window_is_reported() {
+    let (fake, mut server) = start_with_installed_apps("full");
+    let mut windows = canned_replies()["windows"].clone();
+    windows["ok"].as_array_mut().unwrap().push(json!({
+        "id": "window-new", "app_id": "firefox", "title": "New Tab", "output": "DP-1",
+        "workspace": "DP-1:2", "x": 0, "y": 0, "w": 800, "h": 600
+    }));
+    fake.when_action("spawn", vec![("windows", windows)]);
+
+    let opened = server.call_text("launch_app", json!({"command": "Firefox"}));
+
+    assert!(server.approval_questions.is_empty());
+    assert!(opened.contains("It opened window window-new"), "{opened}");
+    assert!(opened.contains("user was not asked"), "{opened}");
+    assert_eq!(
+        compositor_actions(&fake),
+        vec!["spawn:/usr/lib/firefox/firefox"]
+    );
+}
+
+#[test]
+fn only_apps_by_name_and_web_pages_in_a_browser_skip_the_question() {
+    let (fake, mut server) = start_with_installed_apps("full");
+
+    for (tool, arguments) in [
+        ("launch_app", json!({"command": "kitty"})),
+        ("launch_app", json!({"command": "firefox --profile /tmp/x"})),
+        (
+            "launch_app",
+            json!({"command": "firefox", "url": "file:///etc/passwd"}),
+        ),
+        ("run_action", json!({"action": "spawn sh -c 'firefox'"})),
+        ("run_action", json!({"action": "spawn:kitty"})),
+    ] {
+        let questions_before = server.approval_questions.len();
+        let declined = server.call_tool(tool, arguments.clone());
+        assert!(
+            error_message(&declined).contains("not started"),
+            "{arguments}: {declined}"
+        );
+        assert_eq!(
+            server.approval_questions.len(),
+            questions_before + 1,
+            "{arguments}"
+        );
+    }
+    assert!(compositor_actions(&fake).is_empty());
+
+    let questions_before = server.approval_questions.len();
+    let page = server.call_text("launch_app", json!({"url": "https://x.org/?a=1&b=$(id)"}));
+    server.call_text("run_action", json!({"action": "spawn firefox"}));
+
+    assert!(page.contains("No new window appeared"), "{page}");
+    assert_eq!(server.approval_questions.len(), questions_before);
+    assert_eq!(
+        compositor_actions(&fake),
+        vec![
+            "spawn:/usr/lib/firefox/firefox 'https://x.org/?a=1&b=$(id)'",
+            "spawn:/usr/lib/firefox/firefox"
+        ]
+    );
+}
+
+#[test]
+fn profiles_without_launches_refuse_installed_apps_and_web_pages_too() {
+    for profile in ["no-exec", "read-only"] {
+        let (fake, mut server) = start_with_installed_apps(profile);
+
+        for (tool, arguments) in [
+            ("launch_app", json!({"command": "firefox"})),
+            ("launch_app", json!({"url": "https://x.org"})),
+            ("run_action", json!({"action": "spawn firefox"})),
+        ] {
+            assert_refused_by_profile(&server.call_tool(tool, arguments), profile);
+        }
+        assert!(compositor_actions(&fake).is_empty(), "{profile}");
+    }
 }
 
 #[test]

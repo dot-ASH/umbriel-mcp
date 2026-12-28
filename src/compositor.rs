@@ -207,6 +207,7 @@ pub fn info() -> Value {
         .map(|text| Value::String(text.trim().to_owned()))
         .unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
     json!({
+        "umbriel_mcp_version": env!("CARGO_PKG_VERSION"),
         "installed_version": version,
         "keyboard_layouts": query_or_error("keyboard-layouts"),
         "active_submap": query_or_error("submap"),
