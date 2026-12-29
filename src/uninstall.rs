@@ -1,5 +1,6 @@
 use crate::harness::{
-    self, ConfigFile, Folders, Harness, OwnCli, SERVER_BINARY, SERVER_NAME, WhereRegistered,
+    self, ConfigEditedByHand, ConfigFile, ConfigFormat, Folders, Harness, OwnCli, SERVER_BINARY,
+    SERVER_NAME, WhereRegistered,
 };
 use crate::update::{PackageManager, package_manager_of};
 use anyhow::{Context, Result, anyhow};
@@ -53,6 +54,42 @@ fn toml_entry_in(text: &str, servers_key: &str) -> Entry {
         Some(entry) if entry.to_string().contains(SERVER_BINARY) => Entry::Ours,
         Some(_) => Entry::SomeoneElses,
         None => Entry::Absent,
+    }
+}
+
+fn yaml_entry_in(text: &str, servers_key: &str) -> Entry {
+    let indentation = |line: &str| line.len() - line.trim_start().len();
+    let is_ignored = |line: &str| line.trim().is_empty() || line.trim_start().starts_with('#');
+    let lines_inside = |after: &[&str], outer_indentation: usize| -> Vec<String> {
+        after
+            .iter()
+            .filter(|line| !is_ignored(line))
+            .take_while(|line| indentation(line) > outer_indentation)
+            .map(|line| (*line).to_owned())
+            .collect()
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines
+        .iter()
+        .position(|line| line.trim_end() == format!("{servers_key}:"))
+    else {
+        return Entry::Absent;
+    };
+    let servers = lines_inside(&lines[start + 1..], 0);
+    let servers: Vec<&str> = servers.iter().map(String::as_str).collect();
+    let Some(entry) = servers
+        .iter()
+        .position(|line| line.trim() == format!("{SERVER_NAME}:"))
+    else {
+        return Entry::Absent;
+    };
+    let is_ours = lines_inside(&servers[entry + 1..], indentation(servers[entry]))
+        .iter()
+        .any(|line| line.contains(SERVER_BINARY));
+    if is_ours {
+        Entry::Ours
+    } else {
+        Entry::SomeoneElses
     }
 }
 
@@ -131,19 +168,6 @@ fn invoked_executable() -> Result<(PathBuf, PathBuf)> {
     Ok((invoked, resolved))
 }
 
-fn lists_umbriel_mcp(cli: &OwnCli) -> bool {
-    Command::new(cli.program)
-        .args(cli.lookup)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains(SERVER_BINARY)
-        })
-        .unwrap_or(false)
-}
-
 enum Step {
     EditFile(ConfigFile),
     AskItsCli(OwnCli),
@@ -189,7 +213,7 @@ impl Step {
                     .args(cli.removal)
                     .stdin(Stdio::null())
                     .output();
-                if lists_umbriel_mcp(cli) {
+                if cli.lists_umbriel_mcp() {
                     return Err(anyhow!(
                         "{} still lists umbriel, {}",
                         cli.owner,
@@ -242,19 +266,30 @@ fn plan_for_file(plan: &mut Plan, file: ConfigFile) {
     }
 }
 
-fn plan_for_cli(plan: &mut Plan, cli: OwnCli, toml_config: Option<ConfigFile>) {
-    if found_on_path(cli.program).is_some() && lists_umbriel_mcp(&cli) {
+fn plan_for_cli(plan: &mut Plan, cli: OwnCli, config: Option<ConfigEditedByHand>) {
+    if found_on_path(cli.program).is_some() && cli.lists_umbriel_mcp() {
         plan.steps.push(Step::AskItsCli(cli));
-    } else if let Some(file) = toml_config {
-        plan_for_toml_file(plan, &file, cli.program);
+    } else if let Some(config) = config {
+        plan_for_config_edited_by_hand(plan, &config, cli.program);
     }
 }
 
-fn plan_for_toml_file(plan: &mut Plan, file: &ConfigFile, program: &str) {
+fn plan_for_config_edited_by_hand(plan: &mut Plan, config: &ConfigEditedByHand, program: &str) {
+    let ConfigEditedByHand { file, format } = config;
     let Ok(text) = std::fs::read_to_string(&file.path) else {
         return;
     };
-    let problem = match toml_entry_in(&text, file.servers_key) {
+    let (entry, what_to_remove) = match format {
+        ConfigFormat::Toml => (
+            toml_entry_in(&text, file.servers_key),
+            format!("the [{}.{SERVER_NAME}] table", file.servers_key),
+        ),
+        ConfigFormat::Yaml => (
+            yaml_entry_in(&text, file.servers_key),
+            format!("the \"{SERVER_NAME}\" entry under \"{}\"", file.servers_key),
+        ),
+    };
+    let problem = match entry {
         Entry::Ours => {
             format!("still has umbriel, and `{program}` is not installed or does not list it")
         }
@@ -264,10 +299,9 @@ fn plan_for_toml_file(plan: &mut Plan, file: &ConfigFile, program: &str) {
         _ => return,
     };
     plan.by_hand.push(format!(
-        "{}: {} {problem}; remove the [{}.{SERVER_NAME}] table by hand.",
+        "{}: {} {problem}; remove {what_to_remove} by hand.",
         file.owner,
-        file.path.display(),
-        file.servers_key
+        file.path.display()
     ));
 }
 
@@ -284,9 +318,7 @@ fn plan(folders: &Folders, keep_binary: bool) -> Result<Plan> {
                     plan_for_file(&mut plan, file);
                 }
             }
-            WhereRegistered::InItsOwnCli { cli, toml_config } => {
-                plan_for_cli(&mut plan, cli, toml_config)
-            }
+            WhereRegistered::InItsOwnCli { cli, config } => plan_for_cli(&mut plan, cli, config),
         }
     }
     for dialog in harness::pi_approval_dialogs() {
@@ -424,7 +456,9 @@ pub fn run(assume_yes: bool, keep_binary: bool) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryStep, Entry, binary_step, entry_in, toml_entry_in, without_entry};
+    use super::{
+        BinaryStep, Entry, binary_step, entry_in, toml_entry_in, without_entry, yaml_entry_in,
+    };
     use std::path::Path;
 
     #[test]
@@ -487,5 +521,26 @@ mod tests {
             binary_step(link, target),
             BinaryStep::Remove(link.to_path_buf())
         );
+    }
+
+    #[test]
+    fn a_yaml_entry_is_found_only_under_its_servers_key() {
+        let ours = "model: x\nmcp_servers:\n  # umbriel:\n  github:\n    command: npx\n\n  umbriel:\n    command: /a/umbriel-mcp\n    args:\n    - --profile\nagent: y\n";
+        assert_eq!(yaml_entry_in(ours, "mcp_servers"), Entry::Ours);
+        for someone_elses in [
+            "mcp_servers:\n  umbriel:\n    command: other\nnote: umbriel-mcp\n",
+            "mcp_servers:\n  umbriel:\n    command: other\n  second:\n    command: umbriel-mcp\n",
+        ] {
+            assert_eq!(
+                yaml_entry_in(someone_elses, "mcp_servers"),
+                Entry::SomeoneElses
+            );
+        }
+        for absent in [
+            "notes: umbriel-mcp\n",
+            "mcp_servers:\n  github:\n    command: npx\nother:\n  umbriel:\n    command: umbriel-mcp\n",
+        ] {
+            assert_eq!(yaml_entry_in(absent, "mcp_servers"), Entry::Absent);
+        }
     }
 }

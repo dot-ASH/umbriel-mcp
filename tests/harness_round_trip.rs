@@ -9,6 +9,7 @@ struct Desk {
     home: PathBuf,
     programs: PathBuf,
     codex_home: Option<PathBuf>,
+    hermes_home: Option<PathBuf>,
 }
 
 impl Desk {
@@ -17,6 +18,7 @@ impl Desk {
             home: scratch_directory("round-trip-home"),
             programs: scratch_directory("round-trip-programs"),
             codex_home: None,
+            hermes_home: None,
         }
     }
 
@@ -50,7 +52,13 @@ impl Desk {
             .env("PATH", &self.programs)
             .env_remove("PI_CODING_AGENT_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("HERMES_HOME")
             .envs(self.codex_home.iter().map(|folder| ("CODEX_HOME", folder)))
+            .envs(
+                self.hermes_home
+                    .iter()
+                    .map(|folder| ("HERMES_HOME", folder)),
+            )
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -200,6 +208,101 @@ fn the_codex_table_is_named_even_when_removing_the_rest_is_not_confirmed() {
         printed.contains("remove the [mcp_servers.umbriel] table by hand"),
         "{printed}"
     );
+}
+
+fn hermes_that(adding: &str, setting: &str) -> String {
+    format!(
+        r#"config="$HOME/.hermes/config.yaml"
+echo "$*" >> "$HOME/asked-of-hermes"
+case "$1 $2" in
+  "mcp add") {adding};;
+  "config get") read -r table < "$config" || exit 1
+    while read -r line; do printf '%s\n' "$line"; done < "$config";;
+  "config set") {setting};;
+  "mcp remove") : > "$config";;
+esac"#
+    )
+}
+
+const HERMES_SAVES_THE_SERVER: &str =
+    r#"printf 'mcp_servers:\n  %s:\n    command: %s\n' "$3" "$5" > "$config""#;
+const HERMES_SAVES_THE_SETTING: &str =
+    r#"printf '    elicitation:\n      enabled: %s\n' "$4" >> "$config""#;
+
+fn desk_with_hermes(adding: &str, setting: &str) -> Desk {
+    Desk::new()
+        .with_folder_of(".hermes/config.yaml")
+        .with_harness_cli("hermes", &hermes_that(adding, setting))
+}
+
+#[test]
+fn hermes_is_registered_again_without_its_dialog_and_then_removed() {
+    let desk = desk_with_hermes(HERMES_SAVES_THE_SERVER, HERMES_SAVES_THE_SETTING);
+    desk.run(&["install", "hermes"]);
+    let printed = desk.run(&["install", "hermes"]);
+
+    assert!(printed.contains("asks you in the chat"), "{printed}");
+    let config = desk.read(".hermes/config.yaml");
+    assert!(config.contains("enabled: false"), "{config}");
+    let asked = desk.read("asked-of-hermes");
+    let second_time = asked.rfind("mcp add").unwrap();
+    assert!(
+        asked[..second_time].ends_with("mcp remove umbriel\n"),
+        "{asked}"
+    );
+
+    assert_registered_then_removed(&desk, ".hermes/config.yaml", "Hermes");
+}
+
+#[test]
+fn a_hermes_install_that_saved_nothing_is_not_called_a_success() {
+    let desk = desk_with_hermes("echo Cancelled.", HERMES_SAVES_THE_SETTING);
+
+    let (succeeded, printed) = desk.run_to_the_end(&["install", "hermes"]);
+
+    assert!(!succeeded, "{printed}");
+    assert!(printed.contains("did not save umbriel"), "{printed}");
+    assert!(!printed.contains("Registered umbriel"), "{printed}");
+    assert!(!desk.read("asked-of-hermes").contains("config set"));
+}
+
+#[test]
+fn hermes_keeping_its_dialog_is_reported_with_the_command_to_run() {
+    let desk = desk_with_hermes(HERMES_SAVES_THE_SERVER, "exit 1");
+
+    let (succeeded, printed) = desk.run_to_the_end(&["install", "hermes"]);
+
+    assert!(!succeeded, "{printed}");
+    assert!(
+        printed.contains("hermes config set mcp_servers.umbriel.elicitation.enabled false"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn without_the_hermes_cli_the_config_is_printed_and_uninstall_names_what_to_remove() {
+    for (hermes_home, file) in [
+        (None, ".hermes/config.yaml"),
+        (Some("hermes-elsewhere"), "hermes-elsewhere/config.yaml"),
+    ] {
+        let mut desk = Desk::new().with_folder_of(file);
+        desk.hermes_home = hermes_home.map(|folder| desk.home.join(folder));
+        let printed = desk.run(&["install", "hermes", "--profile", "no-exec"]);
+        let start = printed.find("mcp_servers:").expect("a printed entry");
+        let snippet = printed[start..].split("\n\n").next().unwrap();
+        assert!(snippet.contains(r#"["--profile","no-exec"]"#), "{printed}");
+        std::fs::write(desk.home.join(file), snippet).unwrap();
+
+        let (succeeded, printed) = desk.run_to_the_end(&["uninstall", "--keep-binary"]);
+
+        assert!(!succeeded, "{printed}");
+        assert!(printed.contains(file), "{printed}");
+        assert!(
+            printed.contains(r#"remove the "umbriel" entry under "mcp_servers" by hand"#),
+            "{printed}"
+        );
+        assert_eq!(desk.read(file), snippet);
+    }
 }
 
 #[test]

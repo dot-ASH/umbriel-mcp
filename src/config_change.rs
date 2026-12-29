@@ -60,8 +60,7 @@ pub struct WriteApproval {
     /// Keep a backup of the previous config next to it (backups accumulate in the config folder)
     #[serde(default = "keep_backup_unless_told_otherwise")]
     pub backup: bool,
-    /// Also apply further config changes in this session without asking (changes with a caution,
-    /// or that start programs, still ask)
+    /// Also apply further config changes in this session without asking (changes with a caution, or that start programs, still ask)
     #[serde(default)]
     pub allow_rest_of_session: bool,
 }

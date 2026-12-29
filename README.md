@@ -45,7 +45,7 @@ programs.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dot-ASH/umbriel-mcp/main/install.sh | sh
 umbriel-mcp doctor               # check socket, input protocols and screen helpers
-umbriel-mcp install claude-code  # or: pi, codex, vscode, opencode, cursor, zed
+umbriel-mcp install claude-code  # or: pi, codex, hermes, vscode, opencode, cursor, zed
 ```
 
 Restart your harness, then ask it *"What's on workspace 4?"*
@@ -212,7 +212,7 @@ and gives generic guidance elsewhere.
 
 ```sh
 arch=$(uname -m)   # x86_64 or aarch64
-tag=v0.6.3
+tag=v0.6.4
 base="https://github.com/dot-ASH/umbriel-mcp/releases/download/$tag"
 curl -LO "$base/umbriel-mcp-$tag-$arch-linux.tar.gz"
 curl -LO "$base/SHA256SUMS"
@@ -247,7 +247,8 @@ The socket is found through `UMBRIEL_SOCKET`, falling back to
 When `WAYLAND_DISPLAY` is not set, the server reads the display name from the
 `umbriel-<display>.sock` file in `$XDG_RUNTIME_DIR` (and uses `wayland-0` if there is none),
 so keyboard, pointer, screenshot and clipboard tools work in a server started before the
-session variables existed. `XDG_RUNTIME_DIR` is still required.
+session variables existed. When `XDG_RUNTIME_DIR` is not set either, the server uses
+`/run/user/<your user id>` if that folder exists and is yours.
 
 </details>
 
@@ -262,7 +263,7 @@ everything is ready.
 ## Register with your harness
 
 ```sh
-umbriel-mcp install pi            # also: claude-code, codex, vscode, opencode, cursor
+umbriel-mcp install pi            # also: claude-code, codex, hermes, vscode, opencode, cursor
 umbriel-mcp install zed           # prints config to paste
 umbriel-mcp install claude-code --profile no-exec
 ```
@@ -275,6 +276,7 @@ itself:
 | pi | `pi mcp add` with direct exposure and a description |
 | Claude Code | `claude mcp add --scope user` |
 | Codex | `codex mcp add` |
+| Hermes | `hermes mcp add`, then turns off its approval dialog for umbriel |
 | VS Code | `code --add-mcp` |
 | opencode | `opencode mcp add` |
 | Cursor | `cursor-agent mcp add`, if your `cursor-agent` has it |
@@ -293,11 +295,30 @@ Any other MCP client can use the plain stdio form:
 <details>
 <summary>Details</summary>
 
-If Codex's, opencode's or Cursor's CLI is not installed, or Cursor's has no `mcp add`, the config to
+If Codex's, Hermes's, opencode's or Cursor's CLI is not installed, or Cursor's has no `mcp add`, the config to
 paste is printed instead. A profile is added to the registration only if you pass
 `--profile`, so the default stays `full`.
 
-Installing for Codex again replaces its whole `umbriel` entry, including options you added to it.
+Installing for Codex or Hermes again replaces its whole `umbriel` entry, including options you added
+to it.
+
+Codex passes only a few environment variables to MCP servers. umbriel-mcp finds Umbriel without
+them, but if you moved your config with `XDG_CONFIG_HOME`, add this line to the `umbriel` entry in
+`~/.codex/config.toml`:
+
+```toml
+env_vars = ["XDG_CONFIG_HOME"]
+```
+
+Hermes connects to umbriel-mcp first and asks which tools to enable, so run the install in a
+terminal. Its approval dialog does not work with umbriel-mcp: the terminal app refuses without
+showing it (seen in 0.18.2), and it has no way to send back which window or option you chose. The
+install turns it off for umbriel only, and the agent asks you in the chat instead. If you add the
+server yourself, run this too:
+
+```sh
+hermes config set mcp_servers.umbriel.elicitation.enabled false
+```
 
 The pi registration uses direct exposure, so the model sees the tools in its tool list and
 answers "what's on workspace 4?" with one `list_windows` call instead of searching for tools or
@@ -568,7 +589,7 @@ Umbriel's schema, then the edited config is checked with `umbriel config validat
   you get a dialog showing the exact change, with a checkbox for keeping a backup. Only your
   approval writes it; the model cannot answer the dialog. No answer within 10 minutes writes
   nothing. With `approval_policy = "never"`, Codex may decline the dialog without showing it.
-- In clients without it (pi, opencode 1.x), the tool writes nothing and returns the change with
+- In clients without it (pi, opencode 1.x), and in Hermes, the tool writes nothing and returns the change with
   a one-time confirmation code. The model is told to show you the change, ask whether to keep a
   backup, and wait for your answer before calling `apply_config_change`. This relies on the model
   following that instruction, so it is weaker than a dialog. All write tools are marked
@@ -670,9 +691,9 @@ umbriel-mcp uninstall --keep-binary   # only unregister
 
 It lists what it will remove and asks once (`--yes` skips the question):
 
-- the `umbriel` server registered with pi, Claude Code, Codex, opencode, Cursor, VS Code or
-  Zed. Claude Code and Codex are unregistered through their own CLIs, and without Codex's CLI
-  you are told what to remove by hand; in the others' config files only the
+- the `umbriel` server registered with pi, Claude Code, Codex, Hermes, opencode, Cursor, VS
+  Code or Zed. Claude Code, Codex and Hermes are unregistered through their own CLIs, and without
+  Codex's or Hermes's CLI you are told what to remove by hand; in the others' config files only the
   `umbriel` entry is deleted, and comments, formatting and other servers stay as they were. An
   entry named `umbriel` that runs some other program is left alone.
 - the `umbriel-mcp` program itself, when the install script or `umbriel-mcp update` put it

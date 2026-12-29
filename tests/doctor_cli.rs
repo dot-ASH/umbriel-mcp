@@ -76,7 +76,7 @@ fn run_doctor_for(home: &Path, socket: &Path, programs: &Path) -> Output {
         .env("HOME", home)
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("WAYLAND_DISPLAY")
-        .env_remove("XDG_RUNTIME_DIR")
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
         .output()
         .expect("run doctor")
 }
@@ -251,4 +251,21 @@ fn an_umbriel_with_an_event_stream_reports_live_updates() {
         report.contains("[ok]   Compositor events: live updates from Umbriel's event stream"),
         "{report}"
     );
+}
+
+#[test]
+#[ignore = "requires a running Umbriel session"]
+fn the_running_desktop_is_found_with_only_home_and_path_set() {
+    let output = Command::new(env!("CARGO_BIN_EXE_umbriel-mcp"))
+        .arg("doctor")
+        .env_clear()
+        .env("HOME", scratch_directory("bare-home"))
+        .env("PATH", "/usr/bin")
+        .output()
+        .expect("run doctor");
+    let report = report(&output);
+
+    for ready in ["[ok]   Umbriel socket", "[ok]   Virtual pointer protocol"] {
+        assert!(report.contains(ready), "missing {ready:?} in:\n{report}");
+    }
 }

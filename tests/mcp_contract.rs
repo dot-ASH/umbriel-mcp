@@ -1343,18 +1343,29 @@ fn start_editor_with_args(
     outputs: Value,
     approval_reply: Option<Value>,
 ) -> (FakeUmbriel, McpProcess) {
+    let capabilities = if approval_reply.is_some() {
+        json!({"elicitation": {}})
+    } else {
+        json!({})
+    };
+    let (fake, mut server) = start_editor_before_the_handshake(home, args, outputs, approval_reply);
+    server.initialize(capabilities);
+    (fake, server)
+}
+
+fn start_editor_before_the_handshake(
+    home: &std::path::Path,
+    args: &[&str],
+    outputs: Value,
+    approval_reply: Option<Value>,
+) -> (FakeUmbriel, McpProcess) {
     let mut replies = compositor_state_replies();
     replies.insert("outputs".to_string(), json!({ "ok": outputs }));
     let fake = FakeUmbriel::start(replies);
     let tools = fake_tools_directory(None, None);
     fake_umbriel_cli(&tools);
     let path = format!("{}:/usr/bin", tools.display());
-    let capabilities = if approval_reply.is_some() {
-        json!({"elicitation": {}})
-    } else {
-        json!({})
-    };
-    let server = McpProcess::start_as_client(
+    let server = McpProcess::start_before_the_handshake(
         &fake.path,
         args,
         &[
@@ -1362,7 +1373,6 @@ fn start_editor_with_args(
             ("HOME", home.as_os_str()),
             ("XDG_CONFIG_HOME", std::ffi::OsStr::new("")),
         ],
-        capabilities,
         approval_reply,
     );
     (fake, server)
@@ -1470,10 +1480,42 @@ fn a_client_dialog_writes_only_when_the_user_approves() {
     );
 }
 
-fn assert_form_has_no_top_level_labels(form: &Value) {
+fn assert_form_is_shown_correctly_everywhere(form: &Value) {
     assert_eq!(form["type"], "object", "{form}");
     assert!(form.get("title").is_none(), "{form}");
     assert!(form.get("description").is_none(), "{form}");
+    for (field, details) in form["properties"].as_object().expect("form fields") {
+        let description = details["description"].as_str().unwrap_or_default();
+        assert!(!description.contains('\n'), "{field}: {description:?}");
+    }
+}
+
+#[test]
+fn a_harness_that_looks_for_the_newer_protocol_first_still_gets_the_dialog() {
+    let home = home_with_config(KEYBIND_CONFIG);
+    let approve = json!({"action": "accept", "content": {"apply": true}});
+    let (_fake, mut server) =
+        start_editor_before_the_handshake(&home, &[], two_outputs(), Some(approve));
+    let capabilities = json!({"elicitation": {"form": {}, "url": {}}});
+
+    let discovered = server.request(
+        "server/discover",
+        json!({"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "contract-test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
+        }}),
+    );
+    assert_eq!(discovered["error"]["code"], -32601, "{discovered}");
+    server.initialize(capabilities);
+
+    let response = server.call_tool("set_option", json!({"key":"layout.gap","value":12}));
+
+    assert!(
+        text_content(&response).contains("Applied: Set layout.gap to 12"),
+        "{response}"
+    );
+    assert_eq!(server.approval_questions.len(), 1);
 }
 
 #[test]
@@ -1656,7 +1698,7 @@ fn the_dialog_asks_whether_to_keep_a_backup_and_defaults_to_yes() {
 
     let response = server.call_tool("set_option", json!({"key":"layout.gap","value":12}));
 
-    assert_form_has_no_top_level_labels(&server.approval_forms[0]);
+    assert_form_is_shown_correctly_everywhere(&server.approval_forms[0]);
     let backup_field = &server.approval_forms[0]["properties"]["backup"];
     assert_eq!(
         backup_field["type"], "boolean",
@@ -1829,7 +1871,7 @@ fn a_user_requested_screenshot_lets_the_user_pick_a_window() {
         arguments.windows(2).any(|pair| pair == ["-T", "hidden"]),
         "{arguments:?}"
     );
-    assert_form_has_no_top_level_labels(&desktop.server.approval_forms[0]);
+    assert_form_is_shown_correctly_everywhere(&desktop.server.approval_forms[0]);
     let form = &desktop.server.approval_forms[0]["properties"]["target"];
     let offered: Vec<&str> = form["oneOf"]
         .as_array()
@@ -2092,7 +2134,7 @@ fn a_user_requested_recording_asks_how_long_with_thirty_seconds_preselected() {
         text_content(&started).contains("stops by itself after 5 minutes"),
         "{started}"
     );
-    assert_form_has_no_top_level_labels(&desktop.server.approval_forms[0]);
+    assert_form_is_shown_correctly_everywhere(&desktop.server.approval_forms[0]);
     let duration = &desktop.server.approval_forms[0]["properties"]["duration"];
     assert_eq!(duration["default"], "30", "{duration}");
     assert_eq!(duration["oneOf"][0]["title"], "30 seconds", "{duration}");
@@ -3768,7 +3810,7 @@ fn starting_a_program_asks_first_and_shows_the_command() {
         "{:?}",
         server.approval_questions
     );
-    assert_form_has_no_top_level_labels(&server.approval_forms[0]);
+    assert_form_is_shown_correctly_everywhere(&server.approval_forms[0]);
     let allow = &server.approval_forms[0]["properties"]["allow_rest_of_session"];
     assert_eq!(allow["default"], false, "{:?}", server.approval_forms);
     assert!(text_content(&launched).contains("Started"), "{launched}");

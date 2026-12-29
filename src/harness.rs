@@ -2,6 +2,7 @@ use crate::profile::Profile;
 use clap::ValueEnum;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use toml_edit::{Array, DocumentMut, Item, Table};
 
 pub const SERVER_NAME: &str = "umbriel";
@@ -13,6 +14,7 @@ pub enum Harness {
     Pi,
     ClaudeCode,
     Codex,
+    Hermes,
     Vscode,
     Opencode,
     Cursor,
@@ -33,6 +35,13 @@ pub struct Capability {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct AfterAdding {
+    pub saved_according_to: &'static OwnCli,
+    pub setting: &'static [&'static str],
+    pub problem_when_not_set: &'static str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Registration {
     Delegate {
         program: &'static str,
@@ -41,6 +50,7 @@ pub enum Registration {
         capability: Option<Capability>,
         fallback: Option<Snippet>,
         remove_existing: Option<Vec<String>>,
+        after_adding: Option<&'static AfterAdding>,
     },
     Snippet(Snippet),
 }
@@ -86,7 +96,17 @@ fn codex_config_text(profile: Option<Profile>, server_command: &str) -> String {
     config.to_string().trim_end().to_owned()
 }
 
+fn hermes_config_text(profile: Option<Profile>, server_command: &str) -> String {
+    let command = json!(server_command);
+    let arguments = json!(server_arguments(profile));
+    format!(
+        "{HERMES_SERVERS_KEY}:\n  {SERVER_NAME}:\n    command: {command}\n    args: {arguments}\n    \
+         elicitation:\n      enabled: false"
+    )
+}
+
 const CODEX_SERVERS_KEY: &str = "mcp_servers";
+const HERMES_SERVERS_KEY: &str = "mcp_servers";
 const OPENCODE_SERVERS_KEY: &str = "mcp";
 const CURSOR_SERVERS_KEY: &str = "mcpServers";
 const PI_SERVERS_KEY: &str = "mcpServers";
@@ -105,12 +125,27 @@ pub struct ConfigFile {
     pub servers_key: &'static str,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct OwnCli {
     pub owner: &'static str,
     pub program: &'static str,
     pub lookup: &'static [&'static str],
     pub removal: &'static [&'static str],
     pub advice_when_still_listed: &'static str,
+}
+
+impl OwnCli {
+    pub fn lists_umbriel_mcp(&self) -> bool {
+        Command::new(self.program)
+            .args(self.lookup)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains(SERVER_BINARY)
+            })
+    }
 }
 
 const CLAUDE_CLI: OwnCli = OwnCli {
@@ -129,11 +164,41 @@ const CODEX_CLI: OwnCli = OwnCli {
     advice_when_still_listed: "probably from a project's .codex/config.toml; remove the [mcp_servers.umbriel] table there by hand.",
 };
 
+const HERMES_CLI: OwnCli = OwnCli {
+    owner: "Hermes",
+    program: "hermes",
+    lookup: &["config", "get", "mcp_servers.umbriel"],
+    removal: &["mcp", "remove", SERVER_NAME],
+    advice_when_still_listed: "so remove it by hand with `hermes mcp remove umbriel`.",
+};
+
+const HERMES_ASKS_IN_THE_CHAT: AfterAdding = AfterAdding {
+    saved_according_to: &HERMES_CLI,
+    setting: &[
+        "config",
+        "set",
+        "mcp_servers.umbriel.elicitation.enabled",
+        "false",
+    ],
+    problem_when_not_set: "Hermes's own approval dialog could not be turned off for umbriel, so approvals would be refused without asking you",
+};
+
+#[derive(Clone, Copy)]
+pub enum ConfigFormat {
+    Toml,
+    Yaml,
+}
+
+pub struct ConfigEditedByHand {
+    pub file: ConfigFile,
+    pub format: ConfigFormat,
+}
+
 pub enum WhereRegistered {
     InFiles(Vec<ConfigFile>),
     InItsOwnCli {
         cli: OwnCli,
-        toml_config: Option<ConfigFile>,
+        config: Option<ConfigEditedByHand>,
     },
 }
 
@@ -163,14 +228,28 @@ impl Harness {
             ),
             Harness::ClaudeCode => WhereRegistered::InItsOwnCli {
                 cli: CLAUDE_CLI,
-                toml_config: None,
+                config: None,
             },
             Harness::Codex => WhereRegistered::InItsOwnCli {
                 cli: CODEX_CLI,
-                toml_config: Some(ConfigFile {
-                    owner: CODEX_CLI.owner,
-                    path: codex_folder(home).join("config.toml"),
-                    servers_key: CODEX_SERVERS_KEY,
+                config: Some(ConfigEditedByHand {
+                    file: ConfigFile {
+                        owner: CODEX_CLI.owner,
+                        path: codex_folder(home).join("config.toml"),
+                        servers_key: CODEX_SERVERS_KEY,
+                    },
+                    format: ConfigFormat::Toml,
+                }),
+            },
+            Harness::Hermes => WhereRegistered::InItsOwnCli {
+                cli: HERMES_CLI,
+                config: Some(ConfigEditedByHand {
+                    file: ConfigFile {
+                        owner: HERMES_CLI.owner,
+                        path: hermes_folder(home).join("config.yaml"),
+                        servers_key: HERMES_SERVERS_KEY,
+                    },
+                    format: ConfigFormat::Yaml,
                 }),
             },
             Harness::Vscode => files(
@@ -226,6 +305,7 @@ impl Harness {
                 capability: None,
                 fallback: None,
                 remove_existing: None,
+                after_adding: None,
             },
             Harness::ClaudeCode => Registration::Delegate {
                 program: "claude",
@@ -233,13 +313,8 @@ impl Harness {
                 follow_up: "Start a new Claude Code session and check `/mcp` lists umbriel.",
                 capability: None,
                 fallback: None,
-                remove_existing: Some(
-                    CLAUDE_CLI
-                        .removal
-                        .iter()
-                        .map(|word| (*word).to_owned())
-                        .collect(),
-                ),
+                remove_existing: Some(removal_with(&CLAUDE_CLI)),
+                after_adding: None,
             },
             Harness::Codex => Registration::Delegate {
                 program: CODEX_CLI.program,
@@ -252,6 +327,20 @@ impl Harness {
                     follow_up: "If the file already has an [mcp_servers.umbriel] table, replace it. Then restart Codex.",
                 }),
                 remove_existing: None,
+                after_adding: None,
+            },
+            Harness::Hermes => Registration::Delegate {
+                program: HERMES_CLI.program,
+                arguments: hermes_add_arguments(profile, server_command),
+                follow_up: "Start a new Hermes session. Hermes's own approval dialog does not work with umbriel-mcp, so it is turned off for umbriel and the agent asks you in the chat instead.",
+                capability: None,
+                fallback: Some(Snippet {
+                    file: "~/.hermes/config.yaml (or config.yaml in $HERMES_HOME)",
+                    text: hermes_config_text(profile, server_command),
+                    follow_up: "If the file already has \"mcp_servers\", put the \"umbriel\" entry inside it. Then start a new Hermes session.",
+                }),
+                remove_existing: Some(removal_with(&HERMES_CLI)),
+                after_adding: Some(&HERMES_ASKS_IN_THE_CHAT),
             },
             Harness::Vscode => Registration::Delegate {
                 program: "code",
@@ -268,6 +357,7 @@ impl Harness {
                 capability: None,
                 fallback: None,
                 remove_existing: None,
+                after_adding: None,
             },
             Harness::Opencode => Registration::Delegate {
                 program: "opencode",
@@ -287,6 +377,7 @@ impl Harness {
                     follow_up: "Merge the \"umbriel\" entry into the file's \"mcp\" object, then restart opencode.",
                 }),
                 remove_existing: None,
+                after_adding: None,
             },
             Harness::Cursor => Registration::Delegate {
                 program: "cursor-agent",
@@ -307,6 +398,7 @@ impl Harness {
                     follow_up: "Merge the \"umbriel\" entry into \"mcpServers\", then enable it under Cursor Settings > MCP.",
                 }),
                 remove_existing: None,
+                after_adding: None,
             },
             Harness::Zed => Registration::Snippet(Snippet {
                 file: "Zed settings.json (open it with the `zed: open settings` command)",
@@ -322,10 +414,34 @@ impl Harness {
     }
 }
 
-fn codex_folder(home: &Path) -> PathBuf {
-    std::env::var_os("CODEX_HOME")
+fn removal_with(cli: &OwnCli) -> Vec<String> {
+    cli.removal.iter().map(|word| (*word).to_owned()).collect()
+}
+
+fn hermes_add_arguments(profile: Option<Profile>, server_command: &str) -> Vec<String> {
+    let mut arguments: Vec<String> = ["mcp", "add", SERVER_NAME, "--command", server_command]
+        .map(str::to_owned)
+        .to_vec();
+    let server_arguments = server_arguments(profile);
+    if !server_arguments.is_empty() {
+        arguments.push("--args".to_owned());
+        arguments.extend(server_arguments);
+    }
+    arguments
+}
+
+fn folder_named_by(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
         .filter(|folder| !folder.is_empty())
-        .map_or_else(|| home.join(".codex"), PathBuf::from)
+        .map(PathBuf::from)
+}
+
+fn codex_folder(home: &Path) -> PathBuf {
+    folder_named_by("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))
+}
+
+fn hermes_folder(home: &Path) -> PathBuf {
+    folder_named_by("HERMES_HOME").unwrap_or_else(|| home.join(".hermes"))
 }
 
 fn home_folder() -> Option<PathBuf> {
@@ -397,7 +513,8 @@ pub fn pi_approval_dialogs() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Folders, Harness, Registration, SERVER_SUMMARY, Snippet, WhereRegistered, codex_config_text,
+        Folders, Harness, Registration, SERVER_SUMMARY, Snippet, WhereRegistered,
+        codex_config_text, hermes_config_text,
     };
     use crate::profile::Profile;
     use serde_json::{Value, json};
@@ -506,6 +623,35 @@ mod tests {
             .filter_map(|argument| argument.as_str())
             .collect();
         assert_eq!(arguments, ["--profile", "no-exec"]);
+    }
+
+    #[test]
+    fn hermes_gets_the_command_and_its_arguments_as_separate_options() {
+        let (program, arguments) = delegated(Harness::Hermes, None);
+        assert_eq!(program, "hermes");
+        assert_eq!(
+            arguments,
+            strings(&["mcp", "add", "umbriel", "--command", "umbriel-mcp"])
+        );
+
+        let (_, with_profile) = delegated(Harness::Hermes, Some(Profile::NoExec));
+        assert_eq!(
+            with_profile[4..],
+            strings(&["umbriel-mcp", "--args", "--profile", "no-exec"])
+        );
+    }
+
+    #[test]
+    fn the_hermes_snippet_turns_its_dialog_off_and_quotes_the_command() {
+        assert_eq!(
+            hermes_config_text(Some(Profile::NoExec), "/o\"dd: #/umbriel-mcp"),
+            r#"mcp_servers:
+  umbriel:
+    command: "/o\"dd: #/umbriel-mcp"
+    args: ["--profile","no-exec"]
+    elicitation:
+      enabled: false"#
+        );
     }
 
     #[test]
@@ -624,6 +770,7 @@ mod tests {
             Harness::Pi,
             Harness::ClaudeCode,
             Harness::Codex,
+            Harness::Hermes,
             Harness::Vscode,
             Harness::Opencode,
             Harness::Cursor,

@@ -13,7 +13,7 @@ pub fn socket_path() -> Result<String> {
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
         .context("neither UMBRIEL_SOCKET nor XDG_RUNTIME_DIR is set")?;
     let display = std::env::var("WAYLAND_DISPLAY")
-        .unwrap_or_else(|_| crate::wayland_display::resolve_display_name(None, &[]));
+        .unwrap_or_else(|_| crate::session_environment::resolve_display_name(None, &[]));
     Ok(format!("{runtime_dir}/umbriel-{display}.sock"))
 }
 

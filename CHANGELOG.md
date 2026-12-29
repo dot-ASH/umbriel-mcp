@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.4 (2026-12-29)
+
+### Added
+
+- `umbriel-mcp install hermes` registers the server with Hermes Agent, or prints the config to
+  paste when the `hermes` CLI is not installed. Hermes refuses our approval dialogs without showing
+  them, so they are turned off for umbriel and the agent asks in the chat. `umbriel-mcp uninstall`
+  covers Hermes too.
+
+### Fixed
+
+- Works in Codex without extra settings. Codex starts MCP servers without `XDG_RUNTIME_DIR`, so
+  tools that need Umbriel failed. The server now uses `/run/user/<your id>` when it is missing.
+- Codex gets the approval and capture dialogs. It opened a newer kind of MCP connection that has no
+  place for them, so the server asked in chat instead. The server now declines that connection and
+  Codex falls back to the one with dialogs.
+- A description in the config dialog no longer has a line break, which Claude Code showed as a
+  broken character.
+
 ## 0.6.3 (2026-12-29)
 
 ### Added

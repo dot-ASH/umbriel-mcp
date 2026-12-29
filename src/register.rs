@@ -1,4 +1,4 @@
-use crate::harness::{Capability, Harness, Registration, SERVER_BINARY, Snippet};
+use crate::harness::{AfterAdding, Capability, Harness, Registration, SERVER_BINARY, Snippet};
 use crate::profile::Profile;
 use anyhow::{Result, anyhow};
 use std::process::{Command, ExitCode};
@@ -57,29 +57,54 @@ fn supports(program: &str, capability: &Capability) -> bool {
         .unwrap_or(false)
 }
 
+fn finish(program: &str, after_adding: &AfterAdding) -> Result<()> {
+    if !after_adding.saved_according_to.lists_umbriel_mcp() {
+        return Err(anyhow!(
+            "{} did not save umbriel, so it is not registered now, even if it was before. Run \
+             this again in a terminal and accept the tools when it asks.",
+            after_adding.saved_according_to.owner
+        ));
+    }
+    let was_set = Command::new(program)
+        .args(after_adding.setting)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !was_set {
+        return Err(anyhow!(
+            "umbriel was registered, but {}. Run this yourself:\n  {program} {}",
+            after_adding.problem_when_not_set,
+            after_adding.setting.join(" ")
+        ));
+    }
+    Ok(())
+}
+
 fn execute(registration: Registration) -> Result<()> {
-    let (program, arguments, follow_up, capability, fallback, remove_existing) = match registration
-    {
-        Registration::Snippet(snippet) => {
-            print_snippet(&snippet, None);
-            return Ok(());
-        }
-        Registration::Delegate {
-            program,
-            arguments,
-            follow_up,
-            capability,
-            fallback,
-            remove_existing,
-        } => (
-            program,
-            arguments,
-            follow_up,
-            capability,
-            fallback,
-            remove_existing,
-        ),
-    };
+    let (program, arguments, follow_up, capability, fallback, remove_existing, after_adding) =
+        match registration {
+            Registration::Snippet(snippet) => {
+                print_snippet(&snippet, None);
+                return Ok(());
+            }
+            Registration::Delegate {
+                program,
+                arguments,
+                follow_up,
+                capability,
+                fallback,
+                remove_existing,
+                after_adding,
+            } => (
+                program,
+                arguments,
+                follow_up,
+                capability,
+                fallback,
+                remove_existing,
+                after_adding,
+            ),
+        };
     if !is_on_path(program) {
         return match fallback {
             Some(snippet) => {
@@ -124,6 +149,9 @@ fn execute(registration: Registration) -> Result<()> {
         return Err(anyhow!(
             "`{program}` exited with {status}; registration was not completed"
         ));
+    }
+    if let Some(after_adding) = after_adding {
+        finish(program, after_adding)?;
     }
     println!("Registered umbriel with {program}.\n{follow_up}");
     Ok(())

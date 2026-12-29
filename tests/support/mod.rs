@@ -549,6 +549,18 @@ impl McpProcess {
         capabilities: Value,
         approval_reply: Option<Value>,
     ) -> Self {
+        let mut process =
+            Self::start_before_the_handshake(socket_path, args, environment, approval_reply);
+        process.initialize(capabilities);
+        process
+    }
+
+    pub fn start_before_the_handshake(
+        socket_path: &std::path::Path,
+        args: &[&str],
+        environment: &[(&str, &std::ffi::OsStr)],
+        approval_reply: Option<Value>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_umbriel-mcp"));
         command
             .args(args)
@@ -564,18 +576,16 @@ impl McpProcess {
             .env("XDG_CURRENT_DESKTOP", "umbriel")
             .envs(environment.iter().copied())
             .env("UMBRIEL_SOCKET", socket_path);
-        Self::spawn(command, capabilities, approval_reply)
+        Self::spawn(command, approval_reply)
     }
 
     pub fn start_live() -> Self {
-        Self::spawn(
-            Command::new(env!("CARGO_BIN_EXE_umbriel-mcp")),
-            json!({}),
-            None,
-        )
+        let mut process = Self::spawn(Command::new(env!("CARGO_BIN_EXE_umbriel-mcp")), None);
+        process.initialize(json!({}));
+        process
     }
 
-    fn spawn(mut command: Command, capabilities: Value, approval_reply: Option<Value>) -> Self {
+    fn spawn(mut command: Command, approval_reply: Option<Value>) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -584,7 +594,7 @@ impl McpProcess {
             .expect("start MCP server binary");
         let input = child.stdin.take().expect("MCP server stdin");
         let output = BufReader::new(child.stdout.take().expect("MCP server stdout"));
-        let mut process = Self {
+        Self {
             child,
             input,
             output,
@@ -592,9 +602,11 @@ impl McpProcess {
             approval_reply,
             approval_questions: Vec::new(),
             approval_forms: Vec::new(),
-        };
+        }
+    }
 
-        let initialized = process.request(
+    pub fn initialize(&mut self, capabilities: Value) {
+        let initialized = self.request(
             "initialize",
             json!({
                 "protocolVersion": "2025-06-18",
@@ -603,8 +615,7 @@ impl McpProcess {
             }),
         );
         assert_eq!(initialized["result"]["serverInfo"]["name"], "umbriel-mcp");
-        process.notify("notifications/initialized", json!({}));
-        process
+        self.notify("notifications/initialized", json!({}));
     }
 
     pub fn notify(&mut self, method: &str, params: Value) {
