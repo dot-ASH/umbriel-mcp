@@ -665,9 +665,9 @@ mod tests {
     #[test]
     fn a_file_name_with_a_dash_matches_whether_the_dash_sits_low_or_was_not_read() {
         let before_the_dash = [
-            tsv_row(41, 44, 38, 11, 95, "Nafees"),
-            tsv_row(84, 44, 40, 11, 95, "Ashker"),
-            tsv_row(129, 44, 29, 11, 95, "Sakir"),
+            tsv_row(41, 44, 38, 11, 95, "Jordan"),
+            tsv_row(84, 44, 40, 11, 95, "Hayden"),
+            tsv_row(129, 44, 29, 11, 95, "Blake"),
         ];
         let after_the_dash = [
             tsv_row(172, 44, 52, 11, 95, "Software"),
@@ -680,8 +680,8 @@ mod tests {
 
         for rows in [with_the_dash, without_the_dash] {
             for wanted in [
-                "Nafees Ashker Sakir - Software Engineer CV.docx",
-                "Nafees Ashker Sakir - Software Enginexr CV.docx",
+                "Jordan Hayden Blake - Software Engineer CV.docx",
+                "Jordan Hayden Blake - Software Enginexr CV.docx",
             ] {
                 let found = matches_in_tsv(&tsv(&rows), wanted);
                 assert_eq!(found.len(), 1, "{wanted}");

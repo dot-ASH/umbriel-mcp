@@ -1,6 +1,6 @@
 [package]
 name = "umbriel-mcp"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Nafees Ashker Sakir <nafees.ashker@gmail.com>"]
@@ -12,7 +12,7 @@ documentation = "https://github.com/dot-ASH/umbriel-mcp#readme"
 readme = "README.md"
 keywords = ["mcp", "wayland", "compositor", "umbriel", "automation"]
 categories = ["command-line-utilities", "api-bindings", "os::linux-apis"]
-exclude = ["/target", "/.github", "/AGENTS.md", "/CLAUDE.md", "/docs/agents", "/docs/spec-publishable-0.1.0.md", "/packaging"]
+exclude = ["/target", "/.github", "/AGENTS.md", "/CLAUDE.md", "/docs/agents", "/packaging"]
 
 [dependencies]
 anyhow = "1.0.104"

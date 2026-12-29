@@ -23,7 +23,7 @@ and checks every action against what Umbriel reports.
 
 ---
 
-| 👁 See | 🪟 Control | 🖱 Drive | ⚙ Configure |
+| See | Control | Drive | Configure |
 |---|---|---|---|
 | Capture windows, even on hidden workspaces, read text with OCR, wait for pixels to settle | Focus, move, resize and switch workspaces, each checked in Umbriel's state | Move, click, scroll, drag and type Unicode, only into the window you aimed at | Change settings, keybinds and rules against Umbriel's own schema, with your approval |
 
@@ -45,7 +45,7 @@ programs.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dot-ASH/umbriel-mcp/main/install.sh | sh
 umbriel-mcp doctor               # check socket, input protocols and screen helpers
-umbriel-mcp install claude-code  # or: pi, vscode, opencode, cursor, zed
+umbriel-mcp install claude-code  # or: pi, codex, vscode, opencode, cursor, zed
 ```
 
 Restart your harness, then ask it *"What's on workspace 4?"*
@@ -212,7 +212,7 @@ and gives generic guidance elsewhere.
 
 ```sh
 arch=$(uname -m)   # x86_64 or aarch64
-tag=v0.6.2
+tag=v0.6.3
 base="https://github.com/dot-ASH/umbriel-mcp/releases/download/$tag"
 curl -LO "$base/umbriel-mcp-$tag-$arch-linux.tar.gz"
 curl -LO "$base/SHA256SUMS"
@@ -262,7 +262,7 @@ everything is ready.
 ## Register with your harness
 
 ```sh
-umbriel-mcp install pi            # also: claude-code, vscode, opencode, cursor
+umbriel-mcp install pi            # also: claude-code, codex, vscode, opencode, cursor
 umbriel-mcp install zed           # prints config to paste
 umbriel-mcp install claude-code --profile no-exec
 ```
@@ -274,6 +274,7 @@ itself:
 |---|---|
 | pi | `pi mcp add` with direct exposure and a description |
 | Claude Code | `claude mcp add --scope user` |
+| Codex | `codex mcp add` |
 | VS Code | `code --add-mcp` |
 | opencode | `opencode mcp add` |
 | Cursor | `cursor-agent mcp add`, if your `cursor-agent` has it |
@@ -292,9 +293,11 @@ Any other MCP client can use the plain stdio form:
 <details>
 <summary>Details</summary>
 
-If opencode's or Cursor's CLI is not installed, or Cursor's has no `mcp add`, the config to
+If Codex's, opencode's or Cursor's CLI is not installed, or Cursor's has no `mcp add`, the config to
 paste is printed instead. A profile is added to the registration only if you pass
 `--profile`, so the default stays `full`.
+
+Installing for Codex again replaces its whole `umbriel` entry, including options you added to it.
 
 The pi registration uses direct exposure, so the model sees the tools in its tool list and
 answers "what's on workspace 4?" with one `list_windows` call instead of searching for tools or
@@ -560,10 +563,11 @@ Umbriel's schema, then the edited config is checked with `umbriel config validat
 <details>
 <summary>How approval works in each client</summary>
 
-- In clients that support MCP elicitation (Claude Code 2.1.76+, VS Code, Cursor, opencode v2),
+- In clients that support MCP elicitation (Claude Code 2.1.76+, Codex, VS Code, Cursor,
+  opencode v2),
   you get a dialog showing the exact change, with a checkbox for keeping a backup. Only your
   approval writes it; the model cannot answer the dialog. No answer within 10 minutes writes
-  nothing.
+  nothing. With `approval_policy = "never"`, Codex may decline the dialog without showing it.
 - In clients without it (pi, opencode 1.x), the tool writes nothing and returns the change with
   a one-time confirmation code. The model is told to show you the change, ask whether to keep a
   backup, and wait for your answer before calling `apply_config_change`. This relies on the model
@@ -666,8 +670,9 @@ umbriel-mcp uninstall --keep-binary   # only unregister
 
 It lists what it will remove and asks once (`--yes` skips the question):
 
-- the `umbriel` server registered with pi, Claude Code, opencode, Cursor, VS Code or Zed.
-  Claude Code is unregistered through its own CLI; in the others' config files only the
+- the `umbriel` server registered with pi, Claude Code, Codex, opencode, Cursor, VS Code or
+  Zed. Claude Code and Codex are unregistered through their own CLIs, and without Codex's CLI
+  you are told what to remove by hand; in the others' config files only the
   `umbriel` entry is deleted, and comments, formatting and other servers stay as they were. An
   entry named `umbriel` that runs some other program is left alone.
 - the `umbriel-mcp` program itself, when the install script or `umbriel-mcp update` put it

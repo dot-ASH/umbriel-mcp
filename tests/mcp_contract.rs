@@ -1470,12 +1470,21 @@ fn a_client_dialog_writes_only_when_the_user_approves() {
     );
 }
 
+fn assert_form_has_no_top_level_labels(form: &Value) {
+    assert_eq!(form["type"], "object", "{form}");
+    assert!(form.get("title").is_none(), "{form}");
+    assert!(form.get("description").is_none(), "{form}");
+}
+
 #[test]
-fn declining_or_unticking_in_the_dialog_writes_nothing() {
-    for reply in [
-        json!({"action": "decline"}),
-        json!({"action": "cancel"}),
-        json!({"action": "accept", "content": {"apply": false}}),
+fn declining_closing_or_unticking_in_the_dialog_writes_nothing() {
+    for (reply, reason) in [
+        (json!({"action": "decline"}), "did not approve"),
+        (json!({"action": "cancel"}), "closed without an answer"),
+        (
+            json!({"action": "accept", "content": {"apply": false}}),
+            "did not approve",
+        ),
     ] {
         let home = home_with_config(KEYBIND_CONFIG);
         let (_fake, mut server) = start_editor(&home, "full", two_outputs(), Some(reply.clone()));
@@ -1483,7 +1492,7 @@ fn declining_or_unticking_in_the_dialog_writes_nothing() {
         let response = server.call_tool("set_option", json!({"key":"layout.gap","value":20}));
 
         assert!(
-            error_message(&response).contains("did not approve"),
+            error_message(&response).contains(reason),
             "{reply}: {response}"
         );
         assert_eq!(current_config(&home), KEYBIND_CONFIG, "{reply}");
@@ -1647,6 +1656,7 @@ fn the_dialog_asks_whether_to_keep_a_backup_and_defaults_to_yes() {
 
     let response = server.call_tool("set_option", json!({"key":"layout.gap","value":12}));
 
+    assert_form_has_no_top_level_labels(&server.approval_forms[0]);
     let backup_field = &server.approval_forms[0]["properties"]["backup"];
     assert_eq!(
         backup_field["type"], "boolean",
@@ -1819,6 +1829,7 @@ fn a_user_requested_screenshot_lets_the_user_pick_a_window() {
         arguments.windows(2).any(|pair| pair == ["-T", "hidden"]),
         "{arguments:?}"
     );
+    assert_form_has_no_top_level_labels(&desktop.server.approval_forms[0]);
     let form = &desktop.server.approval_forms[0]["properties"]["target"];
     let offered: Vec<&str> = form["oneOf"]
         .as_array()
@@ -1841,20 +1852,25 @@ fn a_user_requested_screenshot_lets_the_user_pick_a_window() {
 }
 
 #[test]
-fn declining_the_choice_captures_nothing() {
-    let mut desktop =
-        CaptureDesktop::start("full", Some(json!({"action": "decline"})), FAKE_RECORDER);
+fn declining_or_closing_the_choice_captures_nothing() {
+    for (action, reason) in [
+        ("decline", "The user did not choose what to capture"),
+        ("cancel", "The question was closed without an answer"),
+    ] {
+        let mut desktop =
+            CaptureDesktop::start("full", Some(json!({"action": action})), FAKE_RECORDER);
 
-    let response = desktop.server.call_tool(
-        "screenshot_with_ocr",
-        json!({"ask_user_what_to_capture": true}),
-    );
+        let response = desktop.server.call_tool(
+            "screenshot_with_ocr",
+            json!({"ask_user_what_to_capture": true}),
+        );
 
-    assert!(
-        error_message(&response).contains("nothing was captured"),
-        "{response}"
-    );
-    assert!(desktop.grim_arguments().is_empty());
+        assert!(
+            error_message(&response).contains(&format!("{reason}, so nothing was captured")),
+            "{response}"
+        );
+        assert!(desktop.grim_arguments().is_empty());
+    }
 }
 
 #[test]
@@ -2076,6 +2092,7 @@ fn a_user_requested_recording_asks_how_long_with_thirty_seconds_preselected() {
         text_content(&started).contains("stops by itself after 5 minutes"),
         "{started}"
     );
+    assert_form_has_no_top_level_labels(&desktop.server.approval_forms[0]);
     let duration = &desktop.server.approval_forms[0]["properties"]["duration"];
     assert_eq!(duration["default"], "30", "{duration}");
     assert_eq!(duration["oneOf"][0]["title"], "30 seconds", "{duration}");
@@ -3751,6 +3768,7 @@ fn starting_a_program_asks_first_and_shows_the_command() {
         "{:?}",
         server.approval_questions
     );
+    assert_form_has_no_top_level_labels(&server.approval_forms[0]);
     let allow = &server.approval_forms[0]["properties"]["allow_rest_of_session"];
     assert_eq!(allow["default"], false, "{:?}", server.approval_forms);
     assert!(text_content(&launched).contains("Started"), "{launched}");

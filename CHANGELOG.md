@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.3 (2026-12-29)
+
+### Added
+
+- `umbriel-mcp install codex` registers the server with Codex, or prints the config to paste when
+  the `codex` CLI is not installed. `umbriel-mcp uninstall` covers Codex too.
+
+### Changed
+
+- Clicks, drags and scrolls pause for 50 ms after the pointer moves, and hold the button for 50 ms.
+  A browser sometimes did not react to a click sent with no pause.
+- Closing an approval or capture question is reported as closed without an answer. It used to be
+  reported as the user refusing.
+
+### Fixed
+
+- Approval forms no longer carry a top-level title, which made Codex reject them without showing
+  them.
+
 ## 0.6.2 (2026-12-28)
 
 ### Added

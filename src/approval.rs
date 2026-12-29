@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
-use rmcp::service::{ElicitationError, ElicitationMode, ElicitationSafe, ServiceError};
+use rmcp::model::{ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationSchema};
+use rmcp::service::{ElicitationMode, ElicitationSafe, ServiceError};
 use rmcp::{Peer, RoleServer};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -9,6 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APPROVAL_WINDOW: Duration = Duration::from_secs(600);
+pub const CLOSED_WITHOUT_AN_ANSWER: &str = "The question was closed without an answer";
 
 pub fn approval_window_in_minutes() -> u64 {
     APPROVAL_WINDOW.as_secs() / 60
@@ -49,6 +51,7 @@ pub trait Request: Send + Sync {
 pub enum Reply<Form> {
     Answered(Form),
     Refused,
+    Closed,
     Unanswered,
     NoDialog,
     Failed(String),
@@ -59,6 +62,22 @@ pub trait Dialog: Sync {
     -> impl Future<Output = Reply<Form>> + Send;
 }
 
+fn form_without_top_level_labels<Form: ApprovalForm>() -> serde_json::Result<ElicitationSchema> {
+    let mut form = ElicitationSchema::from_type::<Form>()?;
+    form.title = None;
+    form.description = None;
+    Ok(form)
+}
+
+fn reply_in<Form: ApprovalForm>(result: ElicitResult) -> Reply<Form> {
+    match (result.action, result.content) {
+        (ElicitationAction::Accept, Some(content)) => serde_json::from_value(content)
+            .map_or_else(|error| Reply::Failed(error.to_string()), Reply::Answered),
+        (ElicitationAction::Accept, None) | (ElicitationAction::Decline, _) => Reply::Refused,
+        _ => Reply::Closed,
+    }
+}
+
 impl Dialog for Peer<RoleServer> {
     async fn ask<Form: ApprovalForm>(&self, question: String) -> Reply<Form> {
         if !self
@@ -67,17 +86,21 @@ impl Dialog for Peer<RoleServer> {
         {
             return Reply::NoDialog;
         }
+        let requested_schema = match form_without_top_level_labels::<Form>() {
+            Ok(form) => form,
+            Err(error) => return Reply::Failed(error.to_string()),
+        };
+        let request = ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: question,
+            requested_schema,
+        };
         match self
-            .elicit_with_timeout::<Form>(question, Some(APPROVAL_WINDOW))
+            .create_elicitation_with_timeout(request, Some(APPROVAL_WINDOW))
             .await
         {
-            Ok(Some(form)) => Reply::Answered(form),
-            Ok(None)
-            | Err(ElicitationError::UserDeclined)
-            | Err(ElicitationError::UserCancelled)
-            | Err(ElicitationError::NoContent) => Reply::Refused,
-            Err(ElicitationError::Service(ServiceError::Timeout { .. })) => Reply::Unanswered,
-            Err(ElicitationError::CapabilityNotSupported) => Reply::NoDialog,
+            Ok(result) => reply_in(result),
+            Err(ServiceError::Timeout { .. }) => Reply::Unanswered,
             Err(error) => Reply::Failed(error.to_string()),
         }
     }
@@ -147,6 +170,7 @@ impl<Requested: Request> Approvals<Requested> {
                 None => Err(anyhow!(request.not_done_because(wording.refused))),
             },
             Reply::Refused => Err(anyhow!(request.not_done_because(wording.refused))),
+            Reply::Closed => Err(anyhow!(request.not_done_because(CLOSED_WITHOUT_AN_ANSWER))),
             Reply::Unanswered => Err(anyhow!(request.not_done_because(&format!(
                 "The user did not answer within {} minutes",
                 approval_window_in_minutes()
@@ -235,6 +259,7 @@ pub mod scripted {
     pub enum Script {
         Answers(Value),
         Refuses,
+        Closes,
         NeverAnswers,
         HasNoDialog,
         Breaks,
@@ -266,6 +291,7 @@ pub mod scripted {
                     Reply::Answered(serde_json::from_value(form.clone()).unwrap())
                 }
                 Script::Refuses => Reply::Refused,
+                Script::Closes => Reply::Closed,
                 Script::NeverAnswers => Reply::Unanswered,
                 Script::HasNoDialog => Reply::NoDialog,
                 Script::Breaks => Reply::Failed("the pipe closed".to_owned()),
@@ -347,6 +373,10 @@ mod tests {
             (
                 Script::Refuses,
                 "The user did not allow it, so \"kitty\" was not started.",
+            ),
+            (
+                Script::Closes,
+                "The question was closed without an answer, so \"kitty\" was not started.",
             ),
             (
                 Script::NeverAnswers,

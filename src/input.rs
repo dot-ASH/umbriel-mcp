@@ -12,6 +12,8 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 
 const PAUSE_BETWEEN_CLICKS: Duration = Duration::from_millis(100);
+const PAUSE_AFTER_MOVING: Duration = Duration::from_millis(50);
+const PAUSE_WHILE_PRESSED: Duration = Duration::from_millis(50);
 const DEFAULT_SCROLL_NOTCHES: i32 = 3;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -174,12 +176,21 @@ impl<Held: Pointer> PointerInput<Held> {
         Ok(input)
     }
 
-    fn at_target<'a, S: Seat<HeldPointer<'a> = Held>>(
+    fn settled_at<'a, S: Seat<HeldPointer<'a> = Held>>(
+        seat: &'a S,
+        aimed: &Aim,
+    ) -> Result<Self, String> {
+        let input = Self::at(seat, aimed)?;
+        input.pointer.pause(PAUSE_AFTER_MOVING);
+        Ok(input)
+    }
+
+    fn settled_at_target<'a, S: Seat<HeldPointer<'a> = Held>>(
         seat: &'a S,
         target: Option<&Aim>,
     ) -> Result<Self, String> {
         match target {
-            Some(aimed) => Self::at(seat, aimed),
+            Some(aimed) => Self::settled_at(seat, aimed),
             None => Self::where_the_pointer_is(seat),
         }
     }
@@ -204,6 +215,7 @@ impl<Held: Pointer> PointerInput<Held> {
         self.pointer
             .button_down(button)
             .map_err(|error| self.stopped_by(error))?;
+        self.pointer.pause(PAUSE_WHILE_PRESSED);
         if let Err(error) = self.pointer.button_up(button) {
             self.already_happened.push(format!(
                 "{} was pressed and may still be held down",
@@ -235,10 +247,15 @@ impl<Held: Pointer> PointerInput<Held> {
         end: PointerMotion,
     ) -> Result<(), String> {
         self.move_onto(from, start)?;
+        self.pointer.pause(PAUSE_AFTER_MOVING);
         self.pointer
             .button_down(button)
             .map_err(|error| self.stopped_by(error))?;
+        self.pointer.pause(PAUSE_WHILE_PRESSED);
         let moved = self.pointer.move_to(end);
+        if moved.is_ok() {
+            self.pointer.pause(PAUSE_AFTER_MOVING);
+        }
         let released = self.pointer.button_up(button);
         let button_state = match released {
             Ok(()) => "released again",
@@ -341,7 +358,7 @@ impl<S: Seat> Performance<'_, S> {
         self.gate
             .input_reporting_focus("nothing was clicked", |entry| {
                 let target = self.aim_if_given(place, at, entry.desktop())?;
-                let mut pointer = PointerInput::at_target(self.seat, target.as_ref())?;
+                let mut pointer = PointerInput::settled_at_target(self.seat, target.as_ref())?;
                 if double {
                     pointer.double_click(button)?;
                 } else {
@@ -363,7 +380,7 @@ impl<S: Seat> Performance<'_, S> {
         self.gate
             .input_on_text_already_found("nothing was clicked", |entry| {
                 let aimed = aiming::aim_at_text_found_in(found_in, at, entry.desktop())?;
-                PointerInput::at(self.seat, &aimed)?.click_once(Button::Left)?;
+                PointerInput::settled_at(self.seat, &aimed)?.click_once(Button::Left)?;
                 Ok(aiming::describe_pointer_action(
                     &format!("clicked {text:?}"),
                     Some(&aimed),
@@ -383,7 +400,7 @@ impl<S: Seat> Performance<'_, S> {
             .noting_refusals(|| chosen_wheel_turn(direction, notches))?;
         self.gate.input("nothing was scrolled", |entry| {
             let target = self.aim_if_given(place, at, entry.desktop())?;
-            PointerInput::at_target(self.seat, target.as_ref())?.turn_wheel(turn)?;
+            PointerInput::settled_at_target(self.seat, target.as_ref())?.turn_wheel(turn)?;
             Ok(aiming::describe_pointer_action(
                 &wheel_turn_text(turn),
                 target.as_ref(),
@@ -688,7 +705,15 @@ mod tests {
 
         assert_eq!(
             seat.steps(),
-            ["hold", "move 17,55", "down left", "up left", "let go"]
+            [
+                "hold",
+                "move 17,55",
+                "pause 50",
+                "down left",
+                "pause 50",
+                "up left",
+                "let go"
+            ]
         );
         assert!(
             clicked.starts_with("clicked left at screen (17, 55), over window editor"),
@@ -714,10 +739,36 @@ mod tests {
             [
                 "hold",
                 "down right",
+                "pause 50",
                 "up right",
                 "pause 100",
                 "down right",
+                "pause 50",
                 "up right",
+                "let go"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_double_click_somewhere_else_settles_once_before_the_first_press() {
+        let seat = RecordingSeat::unlocked();
+
+        seat.perform(click_in_editor(None, true)).unwrap();
+
+        assert_eq!(
+            seat.steps(),
+            [
+                "hold",
+                "move 17,55",
+                "pause 50",
+                "down left",
+                "pause 50",
+                "up left",
+                "pause 100",
+                "down left",
+                "pause 50",
+                "up left",
                 "let go"
             ]
         );
@@ -748,7 +799,10 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(seat.steps(), ["hold", "down left", "up left", "let go"]);
+        assert_eq!(
+            seat.steps(),
+            ["hold", "down left", "pause 50", "up left", "let go"]
+        );
         assert!(
             clicked.contains("In the way: the workspace overview is open"),
             "{clicked}"
@@ -879,7 +933,7 @@ mod tests {
 
         assert_eq!(
             seat.steps(),
-            ["hold", "move 17,55", "wheel down 3", "let go"]
+            ["hold", "move 17,55", "pause 50", "wheel down 3", "let go"]
         );
         assert!(
             scrolled.starts_with("scrolled down 3 notches at screen (17, 55)"),
@@ -897,13 +951,15 @@ mod tests {
             at,
         };
 
-        let scrolled = RecordingSeat::unlocked()
+        let seat = RecordingSeat::unlocked();
+        let scrolled = seat
             .perform(scroll_right_once(WHERE_THE_POINTER_IS))
             .unwrap();
         let failure = RecordingSeat::failing_at("wheel")
             .perform(scroll_right_once((Some(5), Some(6))))
             .unwrap_err();
 
+        assert_eq!(seat.steps(), ["hold", "wheel right 1", "let go"]);
         assert!(
             scrolled.starts_with("scrolled right 1 notch where the pointer is"),
             "{scrolled}"
@@ -949,8 +1005,11 @@ mod tests {
             [
                 "hold",
                 "move 17,55",
+                "pause 50",
                 "down left",
+                "pause 50",
                 "move 117,55",
+                "pause 50",
                 "up left",
                 "let go"
             ]
@@ -974,7 +1033,9 @@ mod tests {
             [
                 "hold",
                 "move 17,55",
+                "pause 50",
                 "down left",
+                "pause 50",
                 "move 117,55 failed",
                 "up left",
                 "let go"
@@ -1092,7 +1153,15 @@ mod tests {
 
         assert_eq!(
             seat.steps(),
-            ["hold", "move 40,60", "down left", "up left", "let go"]
+            [
+                "hold",
+                "move 40,60",
+                "pause 50",
+                "down left",
+                "pause 50",
+                "up left",
+                "let go"
+            ]
         );
         assert!(
             clicked.starts_with("clicked \"Save\" at screen (40, 60), over window editor"),

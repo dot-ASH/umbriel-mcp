@@ -22,7 +22,7 @@ body:
     attributes:
       label: Versions
       description: "`umbriel-mcp --version` and `umbriel --version`"
-      placeholder: umbriel-mcp 0.6.2, umbriel 0.x (git abc1234)
+      placeholder: umbriel-mcp 0.6.3, umbriel 0.x (git abc1234)
     validations:
       required: true
   - type: dropdown
@@ -32,6 +32,7 @@ body:
       options:
         - pi
         - Claude Code
+        - Codex
         - VS Code
         - opencode
         - Cursor

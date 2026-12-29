@@ -1,3 +1,4 @@
+use crate::approval::CLOSED_WITHOUT_AN_ANSWER;
 use crate::desktop::{Output, Window};
 use anyhow::{Result, anyhow};
 use rmcp::model::{ElicitRequestParams, ElicitationAction, ElicitationSchema, EnumSchema};
@@ -340,6 +341,9 @@ pub async fn ask_what_to_capture(
                 }),
                 None => nothing("The user did not pick anything"),
             }
+        }
+        Ok(answer) if answer.action == ElicitationAction::Cancel => {
+            nothing(CLOSED_WITHOUT_AN_ANSWER)
         }
         Ok(_) => nothing("The user did not choose what to capture"),
         Err(ServiceError::Timeout { .. }) => nothing(&format!(

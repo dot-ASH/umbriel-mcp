@@ -2,6 +2,7 @@ use crate::profile::Profile;
 use clap::ValueEnum;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use toml_edit::{Array, DocumentMut, Item, Table};
 
 pub const SERVER_NAME: &str = "umbriel";
 pub const SERVER_BINARY: &str = "umbriel-mcp";
@@ -11,6 +12,7 @@ pub const SERVER_SUMMARY: &str = "Inspect and control this desktop's windows, wo
 pub enum Harness {
     Pi,
     ClaudeCode,
+    Codex,
     Vscode,
     Opencode,
     Cursor,
@@ -72,6 +74,19 @@ fn pretty(value: serde_json::Value) -> String {
     serde_json::to_string_pretty(&value).expect("snippet is serializable")
 }
 
+fn codex_config_text(profile: Option<Profile>, server_command: &str) -> String {
+    let mut server = Table::new();
+    server["command"] = toml_edit::value(server_command);
+    server["args"] = toml_edit::value(Array::from_iter(server_arguments(profile)));
+    let mut servers = Table::new();
+    servers.set_implicit(true);
+    servers.insert(SERVER_NAME, Item::Table(server));
+    let mut config = DocumentMut::new();
+    config.insert(CODEX_SERVERS_KEY, Item::Table(servers));
+    config.to_string().trim_end().to_owned()
+}
+
+const CODEX_SERVERS_KEY: &str = "mcp_servers";
 const OPENCODE_SERVERS_KEY: &str = "mcp";
 const CURSOR_SERVERS_KEY: &str = "mcpServers";
 const PI_SERVERS_KEY: &str = "mcpServers";
@@ -93,20 +108,33 @@ pub struct ConfigFile {
 pub struct OwnCli {
     pub owner: &'static str,
     pub program: &'static str,
-    pub lookup: [&'static str; 3],
-    pub removal: [&'static str; 5],
+    pub lookup: &'static [&'static str],
+    pub removal: &'static [&'static str],
+    pub advice_when_still_listed: &'static str,
 }
 
 const CLAUDE_CLI: OwnCli = OwnCli {
     owner: "Claude Code",
     program: "claude",
-    lookup: ["mcp", "get", SERVER_NAME],
-    removal: ["mcp", "remove", "--scope", "user", SERVER_NAME],
+    lookup: &["mcp", "get", SERVER_NAME],
+    removal: &["mcp", "remove", "--scope", "user", SERVER_NAME],
+    advice_when_still_listed: "probably in a project or local scope; remove it by hand with `claude mcp remove umbriel`.",
+};
+
+const CODEX_CLI: OwnCli = OwnCli {
+    owner: "Codex",
+    program: "codex",
+    lookup: &["mcp", "get", SERVER_NAME, "--json"],
+    removal: &["mcp", "remove", SERVER_NAME],
+    advice_when_still_listed: "probably from a project's .codex/config.toml; remove the [mcp_servers.umbriel] table there by hand.",
 };
 
 pub enum WhereRegistered {
     InFiles(Vec<ConfigFile>),
-    InItsOwnCli(OwnCli),
+    InItsOwnCli {
+        cli: OwnCli,
+        toml_config: Option<ConfigFile>,
+    },
 }
 
 impl Harness {
@@ -133,7 +161,18 @@ impl Harness {
                     .map(|folder| pi_config_in(folder))
                     .collect(),
             ),
-            Harness::ClaudeCode => WhereRegistered::InItsOwnCli(CLAUDE_CLI),
+            Harness::ClaudeCode => WhereRegistered::InItsOwnCli {
+                cli: CLAUDE_CLI,
+                toml_config: None,
+            },
+            Harness::Codex => WhereRegistered::InItsOwnCli {
+                cli: CODEX_CLI,
+                toml_config: Some(ConfigFile {
+                    owner: CODEX_CLI.owner,
+                    path: codex_folder(home).join("config.toml"),
+                    servers_key: CODEX_SERVERS_KEY,
+                }),
+            },
             Harness::Vscode => files(
                 "VS Code",
                 VSCODE_SERVERS_KEY,
@@ -194,7 +233,25 @@ impl Harness {
                 follow_up: "Start a new Claude Code session and check `/mcp` lists umbriel.",
                 capability: None,
                 fallback: None,
-                remove_existing: Some(CLAUDE_CLI.removal.map(str::to_owned).to_vec()),
+                remove_existing: Some(
+                    CLAUDE_CLI
+                        .removal
+                        .iter()
+                        .map(|word| (*word).to_owned())
+                        .collect(),
+                ),
+            },
+            Harness::Codex => Registration::Delegate {
+                program: CODEX_CLI.program,
+                arguments: words(&["mcp", "add", SERVER_NAME, "--"]),
+                follow_up: "Start a new Codex session and check `/mcp` lists umbriel.",
+                capability: None,
+                fallback: Some(Snippet {
+                    file: "~/.codex/config.toml (or config.toml in $CODEX_HOME)",
+                    text: codex_config_text(profile, server_command),
+                    follow_up: "If the file already has an [mcp_servers.umbriel] table, replace it. Then restart Codex.",
+                }),
+                remove_existing: None,
             },
             Harness::Vscode => Registration::Delegate {
                 program: "code",
@@ -265,6 +322,12 @@ impl Harness {
     }
 }
 
+fn codex_folder(home: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|folder| !folder.is_empty())
+        .map_or_else(|| home.join(".codex"), PathBuf::from)
+}
+
 fn home_folder() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
@@ -333,9 +396,12 @@ pub fn pi_approval_dialogs() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Folders, Harness, Registration, SERVER_SUMMARY, Snippet, WhereRegistered};
+    use super::{
+        Folders, Harness, Registration, SERVER_SUMMARY, Snippet, WhereRegistered, codex_config_text,
+    };
     use crate::profile::Profile;
     use serde_json::{Value, json};
+    use toml_edit::DocumentMut;
 
     fn delegated(harness: Harness, profile: Option<Profile>) -> (&'static str, Vec<String>) {
         match harness.registration(profile, "umbriel-mcp") {
@@ -403,6 +469,43 @@ mod tests {
                 "umbriel-mcp"
             ])
         );
+    }
+
+    #[test]
+    fn codex_is_registered_through_its_own_cli() {
+        let (program, arguments) = delegated(Harness::Codex, None);
+        assert_eq!(program, "codex");
+        assert_eq!(
+            arguments,
+            strings(&["mcp", "add", "umbriel", "--", "umbriel-mcp"])
+        );
+
+        let (_, with_profile) = delegated(Harness::Codex, Some(Profile::NoExec));
+        assert_eq!(
+            with_profile[3..],
+            strings(&["--", "umbriel-mcp", "--profile", "no-exec"])
+        );
+    }
+
+    #[test]
+    fn the_codex_snippet_is_toml_with_the_command_and_profile_quoted() {
+        assert_eq!(
+            codex_config_text(None, "umbriel-mcp"),
+            "[mcp_servers.umbriel]\ncommand = \"umbriel-mcp\"\nargs = []"
+        );
+
+        let config: DocumentMut = codex_config_text(Some(Profile::NoExec), "/o\"dd\\/umbriel-mcp")
+            .parse()
+            .unwrap();
+        let server = &config["mcp_servers"]["umbriel"];
+        assert_eq!(server["command"].as_str(), Some("/o\"dd\\/umbriel-mcp"));
+        let arguments: Vec<_> = server["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|argument| argument.as_str())
+            .collect();
+        assert_eq!(arguments, ["--profile", "no-exec"]);
     }
 
     #[test]
@@ -520,6 +623,7 @@ mod tests {
         for harness in [
             Harness::Pi,
             Harness::ClaudeCode,
+            Harness::Codex,
             Harness::Vscode,
             Harness::Opencode,
             Harness::Cursor,

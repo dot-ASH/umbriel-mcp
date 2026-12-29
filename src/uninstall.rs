@@ -9,6 +9,7 @@ use jsonc_parser::cst::{CstObjectProp, CstRootNode};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use toml_edit::DocumentMut;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -34,6 +35,21 @@ pub fn entry_in(text: &str, servers_key: &str) -> Entry {
         Err(error) => return Entry::Unreadable(error),
     };
     match umbriel_entry(&root, servers_key) {
+        Some(entry) if entry.to_string().contains(SERVER_BINARY) => Entry::Ours,
+        Some(_) => Entry::SomeoneElses,
+        None => Entry::Absent,
+    }
+}
+
+fn toml_entry_in(text: &str, servers_key: &str) -> Entry {
+    let config = match text.parse::<DocumentMut>() {
+        Ok(config) => config,
+        Err(error) => return Entry::Unreadable(error.message().to_owned()),
+    };
+    match config
+        .get(servers_key)
+        .and_then(|servers| servers.get(SERVER_NAME))
+    {
         Some(entry) if entry.to_string().contains(SERVER_BINARY) => Entry::Ours,
         Some(_) => Entry::SomeoneElses,
         None => Entry::Absent,
@@ -175,10 +191,9 @@ impl Step {
                     .output();
                 if lists_umbriel_mcp(cli) {
                     return Err(anyhow!(
-                        "{} still lists umbriel, probably in a project or local scope; remove it \
-                         by hand with `{} mcp remove umbriel`.",
+                        "{} still lists umbriel, {}",
                         cli.owner,
-                        cli.program
+                        cli.advice_when_still_listed
                     ));
                 }
                 Ok(format!("Removed umbriel from {}.", cli.owner))
@@ -227,6 +242,35 @@ fn plan_for_file(plan: &mut Plan, file: ConfigFile) {
     }
 }
 
+fn plan_for_cli(plan: &mut Plan, cli: OwnCli, toml_config: Option<ConfigFile>) {
+    if found_on_path(cli.program).is_some() && lists_umbriel_mcp(&cli) {
+        plan.steps.push(Step::AskItsCli(cli));
+    } else if let Some(file) = toml_config {
+        plan_for_toml_file(plan, &file, cli.program);
+    }
+}
+
+fn plan_for_toml_file(plan: &mut Plan, file: &ConfigFile, program: &str) {
+    let Ok(text) = std::fs::read_to_string(&file.path) else {
+        return;
+    };
+    let problem = match toml_entry_in(&text, file.servers_key) {
+        Entry::Ours => {
+            format!("still has umbriel, and `{program}` is not installed or does not list it")
+        }
+        Entry::Unreadable(error) if text.contains(SERVER_BINARY) => {
+            format!("mentions umbriel-mcp but could not be read ({error})")
+        }
+        _ => return,
+    };
+    plan.by_hand.push(format!(
+        "{}: {} {problem}; remove the [{}.{SERVER_NAME}] table by hand.",
+        file.owner,
+        file.path.display(),
+        file.servers_key
+    ));
+}
+
 fn plan(folders: &Folders, keep_binary: bool) -> Result<Plan> {
     let mut plan = Plan {
         steps: Vec::new(),
@@ -240,10 +284,8 @@ fn plan(folders: &Folders, keep_binary: bool) -> Result<Plan> {
                     plan_for_file(&mut plan, file);
                 }
             }
-            WhereRegistered::InItsOwnCli(cli) => {
-                if found_on_path(cli.program).is_some() && lists_umbriel_mcp(&cli) {
-                    plan.steps.push(Step::AskItsCli(cli));
-                }
+            WhereRegistered::InItsOwnCli { cli, toml_config } => {
+                plan_for_cli(&mut plan, cli, toml_config)
             }
         }
     }
@@ -319,7 +361,10 @@ fn uninstall(assume_yes: bool, keep_binary: bool) -> Result<bool> {
     if !registered && plan.by_hand.is_empty() {
         println!("umbriel-mcp is not registered with any harness.");
     }
-    let mut succeeded = true;
+    let mut succeeded = plan.by_hand.is_empty();
+    for item in &plan.by_hand {
+        eprintln!("{item}");
+    }
     if !plan.steps.is_empty() {
         println!("This removes:");
         for step in &plan.steps {
@@ -350,10 +395,6 @@ fn uninstall(assume_yes: bool, keep_binary: bool) -> Result<bool> {
             }
         }
     }
-    for item in &plan.by_hand {
-        succeeded = false;
-        eprintln!("{item}");
-    }
     for advice in &plan.advice {
         println!("{advice}");
     }
@@ -383,7 +424,7 @@ pub fn run(assume_yes: bool, keep_binary: bool) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryStep, Entry, binary_step, entry_in, without_entry};
+    use super::{BinaryStep, Entry, binary_step, entry_in, toml_entry_in, without_entry};
     use std::path::Path;
 
     #[test]
@@ -395,6 +436,25 @@ mod tests {
         assert_eq!(entry_in(r#"{"mcp": {}}"#, "mcp"), Entry::Absent);
         assert_eq!(entry_in(r#"{"other": 1}"#, "mcp"), Entry::Absent);
         assert!(matches!(entry_in("{ broken", "mcp"), Entry::Unreadable(_)));
+    }
+
+    #[test]
+    fn a_toml_entry_counts_as_ours_however_it_is_written() {
+        for ours in [
+            "[mcp_servers.umbriel]\ncommand = \"umbriel-mcp\"\n",
+            "[mcp_servers.umbriel]\ncommand = \"env\"\nargs = [\"umbriel-mcp\"]\n",
+            "[mcp_servers]\numbriel = { command = \"/opt/umbriel-mcp\" }\n",
+        ] {
+            assert_eq!(toml_entry_in(ours, "mcp_servers"), Entry::Ours, "{ours}");
+        }
+        let theirs = "[mcp_servers.umbriel]\ncommand = \"other\"\n";
+        assert_eq!(toml_entry_in(theirs, "mcp_servers"), Entry::SomeoneElses);
+        let elsewhere = "note = \"umbriel-mcp\"\n";
+        assert_eq!(toml_entry_in(elsewhere, "mcp_servers"), Entry::Absent);
+        assert!(matches!(
+            toml_entry_in("[broken", "mcp_servers"),
+            Entry::Unreadable(_)
+        ));
     }
 
     #[test]

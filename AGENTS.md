@@ -8,7 +8,7 @@ Issues and specs live as Markdown files under `.scratch/`. See `docs/agents/issu
 
 ### Domain docs
 
-Single-context domain documentation uses a root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
+Single-context domain documentation uses a root `GLOSSARY.md`; ADRs go in `docs/adr/` once the first one is recorded. See `docs/agents/domain.md`.
 
 ## Releases
 
