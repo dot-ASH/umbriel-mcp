@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `umbriel-mcp install hermes` leaves Hermes's approval dialogs on from Hermes 1.1.2, which shows
+  them. Older versions still ask in the chat. Run the install again after updating Hermes.
+
 ## 0.6.4 (2026-12-29)
 
 ### Added

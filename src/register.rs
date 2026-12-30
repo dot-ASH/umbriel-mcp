@@ -57,7 +57,18 @@ fn supports(program: &str, capability: &Capability) -> bool {
         .unwrap_or(false)
 }
 
-fn finish(program: &str, after_adding: &AfterAdding) -> Result<()> {
+fn version_reported_by(program: &str, version_arguments: &[&str]) -> String {
+    Command::new(program)
+        .args(version_arguments)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|output| {
+            String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()
+        })
+        .unwrap_or_default()
+}
+
+fn finish(program: &str, after_adding: &AfterAdding) -> Result<String> {
     if !after_adding.saved_according_to.lists_umbriel_mcp() {
         return Err(anyhow!(
             "{} did not save umbriel, so it is not registered now, even if it was before. Run \
@@ -65,19 +76,23 @@ fn finish(program: &str, after_adding: &AfterAdding) -> Result<()> {
             after_adding.saved_according_to.owner
         ));
     }
+    let owner = after_adding.saved_according_to.owner;
+    let dialogs = after_adding.dialogs;
+    let approvals = dialogs.approvals_for(&version_reported_by(program, dialogs.version_arguments));
+    let setting = dialogs.setting_for(approvals);
     let was_set = Command::new(program)
-        .args(after_adding.setting)
+        .args(&setting)
         .stdin(std::process::Stdio::null())
         .output()
         .is_ok_and(|output| output.status.success());
     if !was_set {
         return Err(anyhow!(
             "umbriel was registered, but {}. Run this yourself:\n  {program} {}",
-            after_adding.problem_when_not_set,
-            after_adding.setting.join(" ")
+            dialogs.problem_when_not_set(owner, approvals),
+            setting.join(" ")
         ));
     }
-    Ok(())
+    Ok(dialogs.report(owner, program, approvals))
 }
 
 fn execute(registration: Registration) -> Result<()> {
@@ -150,10 +165,14 @@ fn execute(registration: Registration) -> Result<()> {
             "`{program}` exited with {status}; registration was not completed"
         ));
     }
-    if let Some(after_adding) = after_adding {
-        finish(program, after_adding)?;
-    }
+    let note_after_adding = match after_adding {
+        Some(after_adding) => Some(finish(program, after_adding)?),
+        None => None,
+    };
     println!("Registered umbriel with {program}.\n{follow_up}");
+    if let Some(note) = note_after_adding {
+        println!("{note}");
+    }
     Ok(())
 }
 

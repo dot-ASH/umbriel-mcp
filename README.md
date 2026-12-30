@@ -276,7 +276,7 @@ itself:
 | pi | `pi mcp add` with direct exposure and a description |
 | Claude Code | `claude mcp add --scope user` |
 | Codex | `codex mcp add` |
-| Hermes | `hermes mcp add`, then turns off its approval dialog for umbriel |
+| Hermes | `hermes mcp add`, then turns its approval dialog on or off for umbriel, by Hermes version |
 | VS Code | `code --add-mcp` |
 | opencode | `opencode mcp add` |
 | Cursor | `cursor-agent mcp add`, if your `cursor-agent` has it |
@@ -311,10 +311,11 @@ env_vars = ["XDG_CONFIG_HOME"]
 ```
 
 Hermes connects to umbriel-mcp first and asks which tools to enable, so run the install in a
-terminal. Its approval dialog does not work with umbriel-mcp: the terminal app refuses without
-showing it (seen in 0.18.2), and it has no way to send back which window or option you chose. The
-install turns it off for umbriel only, and the agent asks you in the chat instead. If you add the
-server yourself, run this too:
+terminal. From Hermes 1.1.2 on, the install leaves Hermes's approval dialog on for umbriel. Older
+versions refuse it without showing it (seen in 0.18.2), so there it is turned off for umbriel only,
+and the agent asks you in the chat instead. Run the install again after updating Hermes. Hermes's
+chat gateways, such as Telegram, may also send back empty answers, which count as no. If approvals
+are refused there without asking you, turn the dialog off:
 
 ```sh
 hermes config set mcp_servers.umbriel.elicitation.enabled false
@@ -584,12 +585,12 @@ Umbriel's schema, then the edited config is checked with `umbriel config validat
 <details>
 <summary>How approval works in each client</summary>
 
-- In clients that support MCP elicitation (Claude Code 2.1.76+, Codex, VS Code, Cursor,
-  opencode v2),
+- In clients that support MCP elicitation (Claude Code 2.1.76+, Codex, Hermes 1.1.2+, VS Code,
+  Cursor, opencode v2),
   you get a dialog showing the exact change, with a checkbox for keeping a backup. Only your
   approval writes it; the model cannot answer the dialog. No answer within 10 minutes writes
   nothing. With `approval_policy = "never"`, Codex may decline the dialog without showing it.
-- In clients without it (pi, opencode 1.x), and in Hermes, the tool writes nothing and returns the change with
+- In clients without it (pi, opencode 1.x, Hermes before 1.1.2), the tool writes nothing and returns the change with
   a one-time confirmation code. The model is told to show you the change, ask whether to keep a
   backup, and wait for your answer before calling `apply_config_change`. This relies on the model
   following that instruction, so it is weaker than a dialog. All write tools are marked

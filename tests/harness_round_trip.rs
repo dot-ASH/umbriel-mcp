@@ -210,11 +210,12 @@ fn the_codex_table_is_named_even_when_removing_the_rest_is_not_confirmed() {
     );
 }
 
-fn hermes_that(adding: &str, setting: &str) -> String {
+fn hermes_that(version: &str, adding: &str, setting: &str) -> String {
     format!(
         r#"config="$HOME/.hermes/config.yaml"
 echo "$*" >> "$HOME/asked-of-hermes"
 case "$1 $2" in
+  "--version ") echo "Hermes Agent {version} (2026.9.24) · stable";;
   "mcp add") {adding};;
   "config get") read -r table < "$config" || exit 1
     while read -r line; do printf '%s\n' "$line"; done < "$config";;
@@ -229,19 +230,49 @@ const HERMES_SAVES_THE_SERVER: &str =
 const HERMES_SAVES_THE_SETTING: &str =
     r#"printf '    elicitation:\n      enabled: %s\n' "$4" >> "$config""#;
 
-fn desk_with_hermes(adding: &str, setting: &str) -> Desk {
+const HERMES_WITHOUT_DIALOGS: &str = "v0.18.2";
+const HERMES_WITH_DIALOGS: &str = "v1.1.2";
+
+fn desk_with_hermes(version: &str, adding: &str, setting: &str) -> Desk {
     Desk::new()
         .with_folder_of(".hermes/config.yaml")
-        .with_harness_cli("hermes", &hermes_that(adding, setting))
+        .with_harness_cli("hermes", &hermes_that(version, adding, setting))
+}
+
+#[test]
+fn a_hermes_that_shows_dialogs_keeps_them_on_and_says_how_to_turn_them_off() {
+    let desk = desk_with_hermes(
+        HERMES_WITH_DIALOGS,
+        HERMES_SAVES_THE_SERVER,
+        HERMES_SAVES_THE_SETTING,
+    );
+
+    let printed = desk.run(&["install", "hermes"]);
+
+    assert!(
+        printed.contains("shows umbriel-mcp's approval dialogs"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("hermes config set mcp_servers.umbriel.elicitation.enabled false"),
+        "{printed}"
+    );
+    let config = desk.read(".hermes/config.yaml");
+    assert!(config.contains("enabled: true"), "{config}");
 }
 
 #[test]
 fn hermes_is_registered_again_without_its_dialog_and_then_removed() {
-    let desk = desk_with_hermes(HERMES_SAVES_THE_SERVER, HERMES_SAVES_THE_SETTING);
+    let desk = desk_with_hermes(
+        HERMES_WITHOUT_DIALOGS,
+        HERMES_SAVES_THE_SERVER,
+        HERMES_SAVES_THE_SETTING,
+    );
     desk.run(&["install", "hermes"]);
     let printed = desk.run(&["install", "hermes"]);
 
     assert!(printed.contains("asks you in the chat"), "{printed}");
+    assert!(printed.contains("1.1.2 or newer"), "{printed}");
     let config = desk.read(".hermes/config.yaml");
     assert!(config.contains("enabled: false"), "{config}");
     let asked = desk.read("asked-of-hermes");
@@ -256,7 +287,11 @@ fn hermes_is_registered_again_without_its_dialog_and_then_removed() {
 
 #[test]
 fn a_hermes_install_that_saved_nothing_is_not_called_a_success() {
-    let desk = desk_with_hermes("echo Cancelled.", HERMES_SAVES_THE_SETTING);
+    let desk = desk_with_hermes(
+        HERMES_WITH_DIALOGS,
+        "echo Cancelled.",
+        HERMES_SAVES_THE_SETTING,
+    );
 
     let (succeeded, printed) = desk.run_to_the_end(&["install", "hermes"]);
 
@@ -268,7 +303,7 @@ fn a_hermes_install_that_saved_nothing_is_not_called_a_success() {
 
 #[test]
 fn hermes_keeping_its_dialog_is_reported_with_the_command_to_run() {
-    let desk = desk_with_hermes(HERMES_SAVES_THE_SERVER, "exit 1");
+    let desk = desk_with_hermes(HERMES_WITHOUT_DIALOGS, HERMES_SAVES_THE_SERVER, "exit 1");
 
     let (succeeded, printed) = desk.run_to_the_end(&["install", "hermes"]);
 

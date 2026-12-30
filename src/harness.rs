@@ -37,8 +37,94 @@ pub struct Capability {
 #[derive(Debug, PartialEq, Eq)]
 pub struct AfterAdding {
     pub saved_according_to: &'static OwnCli,
-    pub setting: &'static [&'static str],
-    pub problem_when_not_set: &'static str,
+    pub dialogs: &'static DialogSwitch,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+pub struct Version(pub u32, pub u32, pub u32);
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+fn version_from_word(word: &str) -> Option<Version> {
+    let numbers: Vec<u32> = word
+        .strip_prefix('v')
+        .unwrap_or(word)
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match numbers[..] {
+        [major, minor, patch] => Some(Version(major, minor, patch)),
+        _ => None,
+    }
+}
+
+pub fn first_version_in(text: &str) -> Option<Version> {
+    text.split_whitespace().find_map(version_from_word)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Approvals {
+    InTheDialog,
+    InTheChat,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DialogSwitch {
+    pub version_arguments: &'static [&'static str],
+    pub first_version_showing_dialogs: Version,
+    pub setting: &'static str,
+}
+
+impl DialogSwitch {
+    pub fn approvals_for(&self, version_text: &str) -> Approvals {
+        match first_version_in(version_text) {
+            Some(version) if version >= self.first_version_showing_dialogs => {
+                Approvals::InTheDialog
+            }
+            _ => Approvals::InTheChat,
+        }
+    }
+
+    pub fn setting_for(&self, approvals: Approvals) -> Vec<&'static str> {
+        let enabled = match approvals {
+            Approvals::InTheDialog => "true",
+            Approvals::InTheChat => "false",
+        };
+        vec!["config", "set", self.setting, enabled]
+    }
+
+    pub fn report(&self, owner: &str, program: &str, approvals: Approvals) -> String {
+        match approvals {
+            Approvals::InTheDialog => format!(
+                "This {owner} shows umbriel-mcp's approval dialogs, so they are on. If approvals are \
+                 refused without asking you, for example in a chat gateway, turn them off with:\n  \
+                 {program} {}",
+                self.setting_for(Approvals::InTheChat).join(" ")
+            ),
+            Approvals::InTheChat => format!(
+                "{owner}'s approval dialogs need {owner} {} or newer, so they are turned off for \
+                 umbriel and the agent asks you in the chat instead. After updating {owner}, run \
+                 `umbriel-mcp install {program}` again.",
+                self.first_version_showing_dialogs
+            ),
+        }
+    }
+
+    pub fn problem_when_not_set(&self, owner: &str, approvals: Approvals) -> String {
+        match approvals {
+            Approvals::InTheDialog => format!(
+                "{owner}'s approval dialogs could not be turned on for umbriel, so the agent may ask you in the chat instead"
+            ),
+            Approvals::InTheChat => format!(
+                "{owner}'s own approval dialog could not be turned off for umbriel, so approvals would be refused without asking you"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,15 +258,15 @@ const HERMES_CLI: OwnCli = OwnCli {
     advice_when_still_listed: "so remove it by hand with `hermes mcp remove umbriel`.",
 };
 
-const HERMES_ASKS_IN_THE_CHAT: AfterAdding = AfterAdding {
+const HERMES_DIALOGS: DialogSwitch = DialogSwitch {
+    version_arguments: &["--version"],
+    first_version_showing_dialogs: Version(1, 1, 2),
+    setting: "mcp_servers.umbriel.elicitation.enabled",
+};
+
+const HERMES_DIALOGS_BY_VERSION: AfterAdding = AfterAdding {
     saved_according_to: &HERMES_CLI,
-    setting: &[
-        "config",
-        "set",
-        "mcp_servers.umbriel.elicitation.enabled",
-        "false",
-    ],
-    problem_when_not_set: "Hermes's own approval dialog could not be turned off for umbriel, so approvals would be refused without asking you",
+    dialogs: &HERMES_DIALOGS,
 };
 
 #[derive(Clone, Copy)]
@@ -332,15 +418,15 @@ impl Harness {
             Harness::Hermes => Registration::Delegate {
                 program: HERMES_CLI.program,
                 arguments: hermes_add_arguments(profile, server_command),
-                follow_up: "Start a new Hermes session. Hermes's own approval dialog does not work with umbriel-mcp, so it is turned off for umbriel and the agent asks you in the chat instead.",
+                follow_up: "Start a new Hermes session.",
                 capability: None,
                 fallback: Some(Snippet {
                     file: "~/.hermes/config.yaml (or config.yaml in $HERMES_HOME)",
                     text: hermes_config_text(profile, server_command),
-                    follow_up: "If the file already has \"mcp_servers\", put the \"umbriel\" entry inside it. Then start a new Hermes session.",
+                    follow_up: "If the file already has \"mcp_servers\", put the \"umbriel\" entry inside it. On Hermes 1.1.2 or newer, set \"enabled: true\" to get umbriel-mcp's approval dialogs instead of being asked in the chat. Then start a new Hermes session.",
                 }),
                 remove_existing: Some(removal_with(&HERMES_CLI)),
-                after_adding: Some(&HERMES_ASKS_IN_THE_CHAT),
+                after_adding: Some(&HERMES_DIALOGS_BY_VERSION),
             },
             Harness::Vscode => Registration::Delegate {
                 program: "code",
@@ -513,8 +599,8 @@ pub fn pi_approval_dialogs() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Folders, Harness, Registration, SERVER_SUMMARY, Snippet, WhereRegistered,
-        codex_config_text, hermes_config_text,
+        Approvals, Folders, HERMES_DIALOGS, Harness, Registration, SERVER_SUMMARY, Snippet,
+        WhereRegistered, codex_config_text, hermes_config_text,
     };
     use crate::profile::Profile;
     use serde_json::{Value, json};
@@ -652,6 +738,33 @@ mod tests {
     elicitation:
       enabled: false"#
         );
+    }
+
+    #[test]
+    fn hermes_dialogs_stay_on_from_the_first_version_that_shows_them() {
+        let approvals = |text: &str| HERMES_DIALOGS.approvals_for(text);
+        assert_eq!(
+            approvals("Hermes Agent v1.1.2 (2026.9.24) · stable · local d8778557d325"),
+            Approvals::InTheDialog
+        );
+        assert_eq!(approvals("Hermes Agent v2.0.0"), Approvals::InTheDialog);
+        assert_eq!(approvals("Hermes Agent v1.1.1"), Approvals::InTheChat);
+        assert_eq!(approvals("Hermes Agent 0.18.2"), Approvals::InTheChat);
+        assert_eq!(approvals("(2026.9.24) unknown"), Approvals::InTheChat);
+        assert_eq!(approvals(""), Approvals::InTheChat);
+    }
+
+    #[test]
+    fn the_hermes_snippet_names_the_first_version_with_dialogs() {
+        let Registration::Delegate {
+            fallback: Some(snippet),
+            ..
+        } = Harness::Hermes.registration(None, "umbriel-mcp")
+        else {
+            panic!("Hermes falls back to a snippet");
+        };
+        let first = HERMES_DIALOGS.first_version_showing_dialogs.to_string();
+        assert!(snippet.follow_up.contains(&first), "{}", snippet.follow_up);
     }
 
     #[test]
