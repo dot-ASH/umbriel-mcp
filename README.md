@@ -212,7 +212,7 @@ and gives generic guidance elsewhere.
 
 ```sh
 arch=$(uname -m)   # x86_64 or aarch64
-tag=v0.6.4
+tag=v0.6.5
 base="https://github.com/dot-ASH/umbriel-mcp/releases/download/$tag"
 curl -LO "$base/umbriel-mcp-$tag-$arch-linux.tar.gz"
 curl -LO "$base/SHA256SUMS"
