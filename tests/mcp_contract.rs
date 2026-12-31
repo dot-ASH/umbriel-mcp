@@ -4349,3 +4349,38 @@ fn a_wait_that_ends_on_a_locked_session_is_an_error_naming_the_lock() {
 
     assert!(message.contains("the session locked"), "{message}");
 }
+
+#[test]
+fn tools_that_can_ask_the_user_say_to_wait_for_the_answer() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut server = McpProcess::start(&fake.path);
+    let waiting_hint = "wait for its result before you reply";
+
+    for tool in [
+        "launch_app",
+        "run_action",
+        "screenshot",
+        "screenshot_with_ocr",
+        "start_recording",
+        "set_option",
+        "reset_option",
+        "set_keybind",
+        "remove_keybind",
+        "add_rule",
+        "replace_rule",
+        "remove_rule",
+    ] {
+        let description = tool_description(&mut server, tool);
+        assert!(description.contains(waiting_hint), "{tool}: {description}");
+        assert!(!description.contains('\n'), "{tool}: {description}");
+    }
+    for tool in [
+        "list_windows",
+        "mouse_click",
+        "apply_config_change",
+        "confirm_launch",
+    ] {
+        let description = tool_description(&mut server, tool);
+        assert!(!description.contains(waiting_hint), "{tool}: {description}");
+    }
+}

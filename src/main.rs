@@ -805,6 +805,15 @@ impl UmbrielServer {
     }
 }
 
+macro_rules! waits_when_it_asks_the_user {
+    ($description:literal) => {
+        concat!(
+            $description,
+            " When it asks the user, it waits for their answer, which can take minutes; if the call comes back before it has finished, wait for its result before you reply."
+        )
+    };
+}
+
 #[tool_router]
 impl UmbrielServer {
     #[tool(
@@ -1059,7 +1068,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Open an installed app or run a command, and report the window that opened. An installed app given by name alone opens without asking the user, and so does an http or https url in a browser; pass only url to use the default browser. Prefer these to xdg-open or a full path. Terminals, extra arguments, files and any other command ask the user first, unless they allowed starting programs for the rest of this session.",
+        description = waits_when_it_asks_the_user!("Open an installed app or run a command, and report the window that opened. An installed app given by name alone opens without asking the user, and so does an http or https url in a browser; pass only url to use the default browser. Prefer these to xdg-open or a full path. Terminals, extra arguments, files and any other command ask the user first, unless they allowed starting programs for the rest of this session."),
         annotations(destructive_hint = true)
     )]
     async fn launch_app(
@@ -1076,7 +1085,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) follow the same rules as launch_app: an installed app by name opens, anything else asks the user first. Focusing a window, switching or moving to a workspace (silently or by column too), toggling floating, fullscreen or the overview, resizing, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed."
+        description = waits_when_it_asks_the_user!("Run any Umbriel action, for anything the other tools do not cover. Use list_actions for the names and argument syntax. Actions that start a program (spawn) follow the same rules as launch_app: an installed app by name opens, anything else asks the user first. Focusing a window, switching or moving to a workspace (silently or by column too), toggling floating, fullscreen or the overview, resizing, setting a layout, and closing or killing a window are checked like the dedicated tools, and no effect is an error; any other action reports whether windows, workspaces or the overview changed.")
     )]
     async fn run_action(
         &self,
@@ -1194,7 +1203,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Capture the screen, one output, one window or one region as a downscaled image, with its capture time. Prefer window_id: it captures that window even on a hidden workspace, without switching to it, and leaves out the user's other windows. Use region to zoom in on a detail at full resolution. When the user asks for a screenshot without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset. Returns a capture handle such as \"c7\": pass it as capture with x, y in this image's pixels to the mouse tools instead of converting coordinates; the last 20 are kept, and a handle is refused once what it shows has moved or its monitor changed. The image's pixels are not screen pixels: the result says how they map onto logical screen pixels, which every other tool uses."
+        description = waits_when_it_asks_the_user!("Capture the screen, one output, one window or one region as a downscaled image, with its capture time. Prefer window_id: it captures that window even on a hidden workspace, without switching to it, and leaves out the user's other windows. Use region to zoom in on a detail at full resolution. When the user asks for a screenshot without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset. Returns a capture handle such as \"c7\": pass it as capture with x, y in this image's pixels to the mouse tools instead of converting coordinates; the last 20 are kept, and a handle is refused once what it shows has moved or its monitor changed. The image's pixels are not screen pixels: the result says how they map onto logical screen pixels, which every other tool uses.")
     )]
     async fn screenshot(
         &self,
@@ -1208,7 +1217,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Capture the screen, one output, one window or one region and return the text found in it by OCR. A window_id reads that window even on a hidden workspace, without switching to it. When the user asks for this without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset. Returns a capture handle for the mouse tools, like screenshot. The result says how image pixels map onto logical screen pixels."
+        description = waits_when_it_asks_the_user!("Capture the screen, one output, one window or one region and return the text found in it by OCR. A window_id reads that window even on a hidden workspace, without switching to it. When the user asks for this without saying what to capture, set ask_user_what_to_capture so they choose; when you capture for yourself, leave it unset. Returns a capture handle for the mouse tools, like screenshot. The result says how image pixels map onto logical screen pixels.")
     )]
     async fn screenshot_with_ocr(
         &self,
@@ -1355,7 +1364,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Bind a key chord to an Umbriel action in the user's config, replacing any existing binding for it. The change is checked with `umbriel config validate` and is only written after the user approves it and they choose whether to keep a backup. Use list_actions for valid actions.",
+        description = waits_when_it_asks_the_user!("Bind a key chord to an Umbriel action in the user's config, replacing any existing binding for it. The change is checked with `umbriel config validate` and is only written after the user approves it and they choose whether to keep a backup. Use list_actions for valid actions."),
         annotations(destructive_hint = true)
     )]
     async fn set_keybind(
@@ -1375,7 +1384,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Remove a key chord's binding from the user's Umbriel config. Only written after the user approves it, and they choose whether to keep a backup.",
+        description = waits_when_it_asks_the_user!("Remove a key chord's binding from the user's Umbriel config. Only written after the user approves it, and they choose whether to keep a backup."),
         annotations(destructive_hint = true)
     )]
     async fn remove_keybind(
@@ -1393,7 +1402,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Change one Umbriel setting in the user's config, such as \"layout.gap\" to 12 or \"appearance.blur.enabled\" to false. Keys and values are checked against Umbriel's schema (see config_options) and with `umbriel config validate`; the change is only written after the user approves it, and they choose whether to keep a backup. Not for keybinds or rule lists.",
+        description = waits_when_it_asks_the_user!("Change one Umbriel setting in the user's config, such as \"layout.gap\" to 12 or \"appearance.blur.enabled\" to false. Keys and values are checked against Umbriel's schema (see config_options) and with `umbriel config validate`; the change is only written after the user approves it, and they choose whether to keep a backup. Not for keybinds or rule lists."),
         annotations(destructive_hint = true)
     )]
     async fn set_option(
@@ -1412,7 +1421,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Remove one setting from the user's Umbriel config so Umbriel uses its default again. Only written after the user approves it, and they choose whether to keep a backup.",
+        description = waits_when_it_asks_the_user!("Remove one setting from the user's Umbriel config so Umbriel uses its default again. Only written after the user approves it, and they choose whether to keep a backup."),
         annotations(destructive_hint = true)
     )]
     async fn reset_option(
@@ -1428,7 +1437,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Add a rule to one of Umbriel's rule lists (window_rule, layer_rule, workspace, scratchpad, input.device, security_context_rule) in the user's config. Fields are checked against Umbriel's schema and the config with `umbriel config validate`; the change is only written after the user approves it, and they choose whether to keep a backup.",
+        description = waits_when_it_asks_the_user!("Add a rule to one of Umbriel's rule lists (window_rule, layer_rule, workspace, scratchpad, input.device, security_context_rule) in the user's config. Fields are checked against Umbriel's schema and the config with `umbriel config validate`; the change is only written after the user approves it, and they choose whether to keep a backup."),
         annotations(destructive_hint = true)
     )]
     async fn add_rule(
@@ -1447,7 +1456,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Replace one rule in a rule list of the user's Umbriel config with a complete new rule. Use read_config first to see the entries; position counts from 1. Only written after the user approves it, and they choose whether to keep a backup.",
+        description = waits_when_it_asks_the_user!("Replace one rule in a rule list of the user's Umbriel config with a complete new rule. Use read_config first to see the entries; position counts from 1. Only written after the user approves it, and they choose whether to keep a backup."),
         annotations(destructive_hint = true)
     )]
     async fn replace_rule(
@@ -1467,7 +1476,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Remove one rule from a rule list of the user's Umbriel config. Use read_config first to see the entries; position counts from 1. Only written after the user approves it, and they choose whether to keep a backup.",
+        description = waits_when_it_asks_the_user!("Remove one rule from a rule list of the user's Umbriel config. Use read_config first to see the entries; position counts from 1. Only written after the user approves it, and they choose whether to keep a backup."),
         annotations(destructive_hint = true)
     )]
     async fn remove_rule(
@@ -1508,7 +1517,7 @@ impl UmbrielServer {
     }
 
     #[tool(
-        description = "Start recording a video of one monitor or one on-screen window to a file in the user's Videos folder. When the user asks for a recording without saying what to record, set ask_user_what_to_capture so they choose; when you start one yourself, give output or window_id, or leave both unset for the focused monitor. Stops by itself after duration_seconds (default 30); stop sooner with stop_recording."
+        description = waits_when_it_asks_the_user!("Start recording a video of one monitor or one on-screen window to a file in the user's Videos folder. When the user asks for a recording without saying what to record, set ask_user_what_to_capture so they choose; when you start one yourself, give output or window_id, or leave both unset for the focused monitor. Stops by itself after duration_seconds (default 30); stop sooner with stop_recording.")
     )]
     async fn start_recording(
         &self,

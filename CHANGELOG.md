@@ -7,6 +7,13 @@
 - `umbriel-mcp install hermes` leaves Hermes's approval dialogs on from Hermes 1.1.2, which shows
   them. Older versions still ask in the chat. Run the install again after updating Hermes.
 
+### Fixed
+
+- Codex could lose a screenshot chosen in its dialog. For GPT-6 models Codex runs tools from a
+  script with a time limit; when the user answered after it, the model was told the script was still
+  running and could stop there. Tools that ask the user now tell the model to wait for their
+  result. The real fix is in Codex.
+
 ## 0.6.4 (2026-12-29)
 
 ### Added
